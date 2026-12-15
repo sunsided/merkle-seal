@@ -269,7 +269,9 @@ What happens:
    `PRAGMA secure_delete = ON` and then truncates its WAL. The log checks the checkpoint
    result: if a reader blocks it, `erase_dek` returns an error and you run it again.
 3. In the same transaction, the log appends a `dek-erased` record on a new key, so the next
-   seal timestamps the erasure, and the erased key is never the key of the last record.
+   seal timestamps the erasure, and the erased key is never the key of the last record. When
+   that record cannot be written (for example a tampered log stops the catch-up), the key is
+   erased anyway and `erase_dek` returns an error that says the record is missing.
 4. `decrypt` returns `Error::KeyErased(id)`. `Verification::dek_erased` is true, and
    `is_valid()` accepts the record when its leaf and seal check out.
 

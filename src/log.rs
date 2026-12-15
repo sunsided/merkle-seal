@@ -534,10 +534,12 @@ impl AuditLog {
     /// time, kind), and the operator must have signed the creation of that
     /// DEK: only an instance with the signing key and the KEK can make such
     /// a record. A record of an erased key cannot decrypt; the erasure must
-    /// carry the operator signature. Key ids never go back along the log: an
-    /// append always uses the newest key, and the erasure stores its
-    /// `dek-erased` record on a new key in the same transaction. So a copied
-    /// row of an erased key cannot follow the last record.
+    /// carry the operator signature, and a later record must use a newer
+    /// key. Key ids never go back along the log: an append always uses the
+    /// newest key, and the erasure stores its `dek-erased` record on a new
+    /// key in the same transaction. So a copied row of an erased key cannot
+    /// follow the last record. When the record could not be written, rows of
+    /// the erased key at the tail fail until a later append uses a newer key.
     ///
     /// # Errors
     ///
@@ -563,11 +565,19 @@ impl AuditLog {
             .ok_or_else(|| unauthored(format!("data key {key} is missing")))?;
 
         if stored.erased_at.is_some() {
-            return if crate::keyring::is_signed_erasure(&self.inner.keys, &stored) {
+            if !crate::keyring::is_signed_erasure(&self.inner.keys, &stored) {
+                return Err(unauthored(format!(
+                    "erasure of data key {key} is not signed"
+                )));
+            }
+
+            // An erasure writes its record on a newer key. Without such a later record (the
+            // erasure went in alone), a row of the erased key can be a copy at the tail.
+            return if store::newer_key_after(&self.inner.pool, row.idx, key).await? {
                 Ok(())
             } else {
                 Err(unauthored(format!(
-                    "erasure of data key {key} is not signed"
+                    "data key {key} is erased and no later record uses a newer key"
                 )))
             };
         }
@@ -666,12 +676,30 @@ impl AuditLog {
     /// bytes can remain in the WAL: call `erase_dek` again.
     pub async fn erase_dek(&self, id: u64) -> Result<bool> {
         // Hold the write lock, so no append of any instance uses the key while it goes away.
-        // The `dek-erased` record goes into the same transaction: the erased key is then
-        // never the key of the last record, which `check_written_by_log` relies on.
+        // The `dek-erased` record goes into the same transaction, on a newer key, which
+        // `check_written_by_log` relies on.
         let mut chain = self.inner.chain.lock().await;
         let mut tx = store::begin_write(&self.inner.pool).await?;
-        let caught_up = self.sync(&mut *tx, &mut chain).await?;
-        let Some(erased_at) = self.erase_locked(&mut tx, id).await? else {
+        let (caught_up, written) = match self.erase_with_record(&mut tx, &mut chain, id).await {
+            Ok(done) => done,
+            Err(e) => {
+                tx.rollback().await?;
+                let erased = self.erase_alone(id).await?;
+                drop(chain);
+                store::flush_wal(&self.inner.pool).await?;
+
+                return Err(if erased {
+                    tracing::warn!(dek_id = id, error = %e, "crypto-erased a data key without its record");
+                    Error::Format(format!(
+                        "data key {id} is erased, but its dek-erased record is not stored: {e}"
+                    ))
+                } else {
+                    e
+                });
+            }
+        };
+
+        let Some((row, key)) = written else {
             // End the transaction first: an open one blocks the WAL checkpoint.
             tx.rollback().await?;
             drop(chain);
@@ -681,11 +709,7 @@ impl AuditLog {
 
             return Ok(false);
         };
-        let payload =
-            serde_json::to_vec(&serde_json::json!({ "dek_id": id, "erased_at": erased_at }))?;
-        let (row, key) = self
-            .write_record(&mut tx, &chain, "dek-erased", &payload)
-            .await?;
+
         tx.commit().await?;
         let record = self.add_committed(&mut chain, &row, key);
         drop(chain);
@@ -698,6 +722,43 @@ impl AuditLog {
         store::flush_wal(&self.inner.pool).await?;
 
         Ok(true)
+    }
+
+    /// Catches up, erases key `id` and writes its `dek-erased` record, all in `tx`.
+    ///
+    /// Returns the caught-up records, and the record with its DEK, or
+    /// `None` when the key does not exist or was erased already.
+    async fn erase_with_record(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        chain: &mut Chain,
+        id: u64,
+    ) -> Result<(Vec<Record>, Option<(RecordRow, CachedDek)>)> {
+        let caught_up = self.sync(&mut *tx, chain).await?;
+        let Some(erased_at) = self.erase_locked(tx, id).await? else {
+            return Ok((caught_up, None));
+        };
+        let payload =
+            serde_json::to_vec(&serde_json::json!({ "dek_id": id, "erased_at": erased_at }))?;
+        let written = self.write_record(tx, chain, "dek-erased", &payload).await?;
+
+        Ok((caught_up, Some(written)))
+    }
+
+    /// Erases key `id` in its own transaction, without the `dek-erased` record.
+    ///
+    /// A failed catch-up or append, for example after tampering, must not
+    /// block a crypto-erasure. The caller holds the chain lock.
+    async fn erase_alone(&self, id: u64) -> Result<bool> {
+        let mut tx = store::begin_write(&self.inner.pool).await?;
+        let erased = self.erase_locked(&mut tx, id).await?.is_some();
+        tx.commit().await?;
+
+        if self.dek_cache().as_ref().is_some_and(|c| c.dek.id() == id) {
+            *self.dek_cache() = None;
+        }
+
+        Ok(erased)
     }
 
     /// Sends an `appended` event for each record.

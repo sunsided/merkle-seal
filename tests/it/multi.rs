@@ -411,3 +411,39 @@ async fn data_key_planted_in_the_database_is_not_used() {
     append(&b, "b", 1).await;
     assert_ne!(b.verify_record(1).await.expect("verify").dek_id, Some(2));
 }
+
+#[tokio::test]
+async fn lagging_instance_accepts_records_of_a_key_erased_later() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let b = instance(dir.path()).await;
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+    assert!(a.erase_dek(1).await.expect("erase"));
+
+    // b never saw records 0 and 1 while their key was live.
+    append(&b, "b", 1).await;
+    assert_eq!(
+        b.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn erasure_is_not_blocked_by_a_tampered_tail() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+
+    sqlx::query(
+        "INSERT INTO records SELECT 2, created_at, kind, envelope, leaf_hash, dek_id \
+         FROM records WHERE idx = 1",
+    )
+    .execute(a.pool())
+    .await
+    .expect("inject");
+
+    let err = b.erase_dek(1).await.expect_err("record cannot be written");
+    assert!(err.to_string().contains("is erased"), "{err}");
+    assert!(b.verify_record(0).await.expect("verify").dek_erased);
+}

@@ -201,6 +201,23 @@ pub(crate) async fn created_at_regressions(pool: &SqlitePool, limit: u64) -> Res
     rows.into_iter().map(to_u64).collect()
 }
 
+/// Returns true when a record after `idx` names a DEK newer than `key` in `records.dek_id`.
+///
+/// The column can be forged, but the caller checks that later record too.
+pub(crate) async fn newer_key_after(
+    db: impl SqliteExecutor<'_>,
+    idx: u64,
+    key: u64,
+) -> Result<bool> {
+    Ok(
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM records WHERE idx > ? AND dek_id > ?)")
+            .bind(to_i64(idx)?)
+            .bind(to_i64(key)?)
+            .fetch_one(db)
+            .await?,
+    )
+}
+
 /// Loads one record.
 pub(crate) async fn record(pool: &SqlitePool, idx: u64) -> Result<Option<RecordRow>> {
     sqlx::query(
