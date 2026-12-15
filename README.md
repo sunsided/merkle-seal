@@ -235,7 +235,15 @@ task dek:erase ID=3       # stop the service first; or: cargo run --example keyc
 ```
 
 In the live demo, the inspector has a **Crypto-erase data key N** button
-(`AuditLog::erase_dek`, safe while the log runs). What happens:
+(`AuditLog::erase_dek`, safe while the log runs).
+
+![Inspector after a crypto-erasure: record 12 is marked Erased, its data key 1 is crypto-erased, the leaf hash, tree head signature, TSA token and inclusion proof still verify, and the event log shows "data key 1 crypto-erased"](docs/screenshot-erased.png)
+
+*Record 12 after erasing data key 1 (records 0 to 39). The reading is gone, but the row
+still matches its leaf and seal S1 still verifies. The erasure itself was appended as
+record 50.*
+
+What happens:
 
 1. Under the append lock, the log stops using the key. If it is the active DEK, the next
    append starts a new one.
