@@ -37,6 +37,10 @@ pub enum Error {
     #[error("malformed data: {0}")]
     Format(String),
 
+    /// The data key of a record was crypto-erased, so the record cannot be decrypted.
+    #[error("data key {0} was crypto-erased")]
+    KeyErased(u64),
+
     /// No record exists at this index.
     #[error("record {0} does not exist")]
     NotFound(u64),

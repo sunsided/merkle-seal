@@ -93,9 +93,31 @@ tasks:
     cmds:
       - cargo clean
 
+  keys:list:
+    desc: List the data keys of the demo database with their KEK and erasure state (DB, KEYS)
+    preconditions: *cargo
+    cmds:
+      - cargo run -q --example keyctl -- list
+
+  keys:rotate:
+    desc: Rotate the KEK - re-wrap all data keys, keep the signing key (stop the demo first)
+    preconditions: *cargo
+    prompt: "Stop the demo first. Rotate the KEK of the demo database now?"
+    cmds:
+      - cargo run -q --example keyctl -- rotate-kek
+
+  dek:erase:
+    desc: Crypto-erase data key ID - its records become unreadable for good (stop the demo first)
+    preconditions: *cargo
+    requires:
+      vars: [ID]
+    prompt: "Crypto-erase data key {{.ID}}? Its records cannot be decrypted afterwards."
+    cmds:
+      - cargo run -q --example keyctl -- erase-dek {{.ID}}
+
   demo:reset:
     desc: Delete the demo database and demo keys (seals and records are lost)
-    prompt: "This deletes weather.db and demo-keys/ — all demo records, seals and keys. Continue?"
+    prompt: "This deletes weather.db, demo-keys/ and retired demo keys — all demo records, seals and keys. Continue?"
     cmds:
       - rm -f weather.db weather.db-shm weather.db-wal
-      - rm -rf demo-keys
+      - rm -rf demo-keys demo-keys.*

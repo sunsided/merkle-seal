@@ -69,7 +69,9 @@ pub struct ProofRow {
 pub async fn connect(url: &str) -> Result<SqlitePool> {
     let options = SqliteConnectOptions::from_str(url)?
         .create_if_missing(true)
-        .journal_mode(SqliteJournalMode::Wal);
+        .journal_mode(SqliteJournalMode::Wal)
+        // Crypto-erasure must not leave the old wrapped key in free pages.
+        .pragma("secure_delete", "ON");
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(options)
@@ -221,29 +223,74 @@ pub(crate) async fn proofs(pool: &SqlitePool, only_pending: bool) -> Result<Vec<
         .collect()
 }
 
+/// One stored data key, exactly as in the database.
+#[derive(Debug, Clone)]
+pub struct DekRow {
+    /// Id of the key. Record envelopes name it in their header.
+    pub id: u64,
+    /// Creation time, RFC 3339 UTC with milliseconds.
+    pub created_at: String,
+    /// The key wrapped by the KEK. Empty after a crypto-erasure.
+    pub wrapped: Vec<u8>,
+    /// Id of the KEK that wrapped the key, see [`crate::crypto::PublicKeys::kek_id`].
+    pub kek_id: Vec<u8>,
+    /// Time of the crypto-erasure, or `None` while the key exists.
+    pub erased_at: Option<String>,
+}
+
 /// Inserts a KEK-wrapped data key.
 pub(crate) async fn insert_dek(
     pool: &SqlitePool,
     id: u64,
     created_at: &str,
     wrapped: &[u8],
+    kek_id: &[u8],
 ) -> Result<()> {
-    sqlx::query("INSERT INTO deks (id, created_at, wrapped) VALUES (?, ?, ?)")
+    sqlx::query("INSERT INTO deks (id, created_at, wrapped, kek_id) VALUES (?, ?, ?, ?)")
         .bind(to_i64(id)?)
         .bind(created_at)
         .bind(wrapped)
+        .bind(kek_id)
         .execute(pool)
         .await?;
 
     Ok(())
 }
 
-/// Loads the KEK-wrapped data key `id`.
-pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<Vec<u8>>> {
-    Ok(sqlx::query_scalar("SELECT wrapped FROM deks WHERE id = ?")
+/// Loads the data key `id`.
+pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<DekRow>> {
+    sqlx::query("SELECT id, created_at, wrapped, kek_id, erased_at FROM deks WHERE id = ?")
         .bind(to_i64(id)?)
         .fetch_optional(pool)
-        .await?)
+        .await?
+        .as_ref()
+        .map(dek_from_row)
+        .transpose()
+}
+
+/// Loads all data keys, ordered by id.
+///
+/// # Errors
+///
+/// Returns [`Error::Db`] when the query fails.
+pub async fn deks(pool: &SqlitePool) -> Result<Vec<DekRow>> {
+    sqlx::query("SELECT id, created_at, wrapped, kek_id, erased_at FROM deks ORDER BY id")
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(dek_from_row)
+        .collect()
+}
+
+/// Converts a database row into a [`DekRow`].
+fn dek_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DekRow> {
+    Ok(DekRow {
+        id: to_u64(row.try_get("id")?)?,
+        created_at: row.try_get("created_at")?,
+        wrapped: row.try_get("wrapped")?,
+        kek_id: row.try_get("kek_id")?,
+        erased_at: row.try_get("erased_at")?,
+    })
 }
 
 /// Returns the highest data key id, or `None` when no key exists.
@@ -253,6 +300,69 @@ pub(crate) async fn max_dek_id(pool: &SqlitePool) -> Result<Option<u64>> {
         .await?;
 
     id.map(to_u64).transpose()
+}
+
+/// Sets `kek_id` on rows from before the KEK id column existed.
+pub(crate) async fn fill_missing_kek_ids(pool: &SqlitePool, kek_id: &[u8]) -> Result<()> {
+    sqlx::query("UPDATE deks SET kek_id = ? WHERE kek_id = X''")
+        .bind(kek_id)
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
+/// Replaces the wrapped form of several data keys in one transaction.
+///
+/// Either all rows change, or none.
+pub(crate) async fn replace_wraps(
+    pool: &SqlitePool,
+    wraps: &[(u64, Vec<u8>)],
+    kek_id: &[u8],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+
+    for (id, wrapped) in wraps {
+        sqlx::query("UPDATE deks SET wrapped = ?, kek_id = ? WHERE id = ? AND erased_at IS NULL")
+            .bind(wrapped)
+            .bind(kek_id)
+            .bind(to_i64(*id)?)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+    flush_wal(pool).await
+}
+
+/// Crypto-erases data key `id`: clears its wrapped form and records the time.
+///
+/// Returns false when no such key exists or it was erased already.
+pub(crate) async fn erase_dek(pool: &SqlitePool, id: u64, erased_at: &str) -> Result<bool> {
+    let changed = sqlx::query(
+        "UPDATE deks SET wrapped = X'', erased_at = ? WHERE id = ? AND erased_at IS NULL",
+    )
+    .bind(erased_at)
+    .bind(to_i64(id)?)
+    .execute(pool)
+    .await?
+    .rows_affected();
+
+    flush_wal(pool).await?;
+
+    Ok(changed == 1)
+}
+
+/// Copies the WAL into the main file and truncates it.
+///
+/// With `secure_delete`, this leaves no copy of replaced key bytes in the
+/// WAL or in free pages of this database file.
+async fn flush_wal(pool: &SqlitePool) -> Result<()> {
+    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+        .execute(pool)
+        .await?;
+
+    Ok(())
 }
 
 /// Converts a log position to the SQLite integer type.

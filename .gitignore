@@ -1,5 +1,6 @@
 /target
 /demo-keys
+/demo-keys.*
 *.db
 *.db-shm
 *.db-wal

@@ -6,6 +6,7 @@ use std::io::Write as _;
 use std::path::Path;
 
 use aws_lc_rs::agreement::{self, X25519};
+use aws_lc_rs::digest;
 use aws_lc_rs::encoding::{AsBigEndian as _, Curve25519SeedBin};
 use aws_lc_rs::kem::{DecapsulationKey, EncapsulationKey, ML_KEM_768};
 use ml_dsa::{KeyExport as _, Keypair as _, MlDsa65, Seed, SigningKey, VerifyingKey};
@@ -43,6 +44,22 @@ pub struct PublicKeys {
     /// X25519 public key (32 bytes).
     #[serde(with = "hex_bytes")]
     pub x25519: Vec<u8>,
+}
+
+impl PublicKeys {
+    /// Returns the id of the KEK: SHA-384 over a label and both KEK public keys.
+    ///
+    /// The `deks` table stores this id next to each wrapped data key, so the
+    /// log can tell which KEK wrapped which key.
+    #[must_use]
+    pub fn kek_id(&self) -> Vec<u8> {
+        let mut ctx = digest::Context::new(&digest::SHA384);
+        ctx.update(b"merkle-seal kek id v1");
+        ctx.update(&self.ml_kem_768);
+        ctx.update(&self.x25519);
+
+        ctx.finish().as_ref().to_vec()
+    }
 }
 
 /// Serializes byte vectors as lowercase hex strings.
@@ -150,8 +167,37 @@ impl Keys {
         })
     }
 
+    /// Returns a copy with the same ML-DSA signing key and a new KEK.
+    ///
+    /// Use it for a KEK rotation: old seals stay verifiable, because the
+    /// signing key does not change.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Crypto`] when key generation fails.
+    pub fn with_new_kek(&self) -> Result<Self> {
+        let seed: [u8; 32] = self
+            .signing
+            .as_seed()
+            .as_slice()
+            .try_into()
+            .map_err(|_| Error::Key(ML_DSA_SEED_FILE.into()))?;
+        let kem = DecapsulationKey::generate(&ML_KEM_768)?;
+        let kem_pub = kem.encapsulation_key()?.key_bytes()?.as_ref().to_vec();
+        let x25519 = agreement::PrivateKey::generate(&X25519)?;
+
+        Self::assemble(&seed, kem, &kem_pub, x25519)
+    }
+
     /// Writes all key files into `dir`. Creates `dir` when necessary.
-    fn save(&self, dir: &Path) -> Result<()> {
+    ///
+    /// Private key files get mode `0600` on Unix. Existing key files are not
+    /// overwritten.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Io`] when a file exists already or a write fails.
+    pub fn save(&self, dir: &Path) -> Result<()> {
         fs::create_dir_all(dir)?;
 
         let x25519_private: Curve25519SeedBin<'_> = self.x25519.as_be_bytes()?;
@@ -223,5 +269,14 @@ mod tests {
         assert_eq!(generated.public().ml_dsa_65, loaded.public().ml_dsa_65);
         assert_eq!(generated.public().ml_kem_768, loaded.public().ml_kem_768);
         assert_eq!(generated.public().x25519, loaded.public().x25519);
+    }
+
+    #[test]
+    fn new_kek_keeps_the_signing_key() {
+        let keys = Keys::generate().expect("keys");
+        let rotated = keys.with_new_kek().expect("rotate");
+
+        assert_eq!(keys.public().ml_dsa_65, rotated.public().ml_dsa_65);
+        assert_ne!(keys.public().kek_id(), rotated.public().kek_id());
     }
 }

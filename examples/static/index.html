@@ -113,6 +113,7 @@
   .verdict { font: 600 12px var(--mono); padding: 2px 8px; border-radius: 2px; color: #fff; background: var(--go); }
   .verdict.bad { background: var(--fault); }
   .verdict.warn { background: var(--amber); color: var(--ink); }
+  .verdict.erased { background: var(--dim); }
   .reading { display: grid; grid-template-columns: repeat(3, 1fr); margin: 12px 0; border: 1px solid var(--rule); }
   .reading div { padding: 6px 8px; border-left: 1px solid var(--rule); }
   .reading div:first-child { border-left: 0; }
@@ -134,6 +135,7 @@
   pre { margin: 6px 0 0; padding: 8px; background: #fff; border: 1px solid var(--rule); white-space: pre-wrap; word-break: break-all; max-height: 220px; overflow: auto; font: 12px/1.5 var(--mono); }
   .tamper { margin-top: 14px; width: 100%; border-color: var(--fault); color: var(--fault); }
   .tamper:hover { background: var(--fault); color: #fff; }
+  .erase { margin-top: 14px; width: 100%; }
   .hint { font-size: 12px; color: var(--dim); margin: 6px 0 0; }
 
   .seal { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 12px; border-top: 1px solid var(--rule); }
@@ -406,15 +408,17 @@ function logEvent(html, cls = "") {
   while ($("events").children.length > 100) $("events").lastChild.remove();
 }
 
-// "intact", "tampered" (this record changed) or "broken" (this record is fine, its seal is not).
+// "intact", "erased" (intact, data key destroyed on purpose), "tampered" (this record changed)
+// or "broken" (this record is fine, its seal is not).
 function verdict(v) {
-  if (!v.leaf_matches || !v.decrypts) return "tampered";
+  if (!v.leaf_matches || !(v.decrypts || v.dek_erased)) return "tampered";
   const s = v.seal;
   const anchored = s && s.bindings.some((b) => b.bound && b.status !== "failed");
   const sealOk = !s || (s.signature_valid && s.root_matches && s.bindings.every((b) => b.bound) && anchored && v.inclusion_valid);
-  return sealOk ? "intact" : "broken";
+  if (!sealOk) return "broken";
+  return v.dek_erased ? "erased" : "intact";
 }
-const VERDICT = { intact: ["Intact", ""], tampered: ["Tampered", "bad"], broken: ["Seal broken", "warn"] };
+const VERDICT = { intact: ["Intact", ""], erased: ["Erased", "erased"], tampered: ["Tampered", "bad"], broken: ["Seal broken", "warn"] };
 
 const check = (ok, label, note = "", warn = false) =>
   `<li class="${ok ? "" : "bad"}"><i class="lamp ${ok ? (warn ? "warn" : "") : "bad"}"></i><span>${label}</span><span class="note">${note}</span></li>`;
@@ -447,10 +451,12 @@ async function select(idx) {
 
   const [label, cls] = VERDICT[result];
   let html = `<div class="head"><h3>Record ${idx}</h3><span class="verdict ${cls}">${label}</span></div>`;
-  html += rec.payload ? readingHtml(rec.payload) : `<p class="group bad">The stored ciphertext no longer authenticates, so the reading cannot be decrypted.</p>`;
+  html += rec.payload ? readingHtml(rec.payload)
+    : v.dek_erased ? `<p class="group">Data key ${v.dek_id} was crypto-erased. The reading is gone for good, but the record and its seal still verify.</p>`
+    : `<p class="group bad">The stored ciphertext no longer authenticates, so the reading cannot be decrypted.</p>`;
   html += `<p class="group">Record</p><ul class="checks">
       ${check(v.leaf_matches, "Stored row matches its leaf hash")}
-      ${check(v.decrypts, "Payload decrypts", v.dek_id == null ? "" : `data key ${v.dek_id}`)}
+      ${check(v.decrypts || v.dek_erased, v.dek_erased ? "Data key crypto-erased" : "Payload decrypts", v.dek_id == null ? "" : `data key ${v.dek_id}`, v.dek_erased)}
     </ul>`;
   if (v.seal) {
     const s = v.seal;
@@ -466,9 +472,16 @@ async function select(idx) {
   if (rec.payload) html += `<details><summary>Decrypted payload</summary><pre>${esc(JSON.stringify(rec.payload, null, 2))}</pre></details>`;
   if (v.inclusion_path.length) html += `<details><summary>Inclusion proof hashes</summary><pre>${v.inclusion_path.map(esc).join("\n")}</pre></details>`;
   html += `<button class="tamper" id="tamper">Flip a byte in the database</button><p class="hint">Changes this record's stored ciphertext directly in SQLite to demonstrate detection.</p>`;
+  if (v.dek_id != null && !v.dek_erased) {
+    html += `<button class="erase" id="erase">Crypto-erase data key ${v.dek_id}</button><p class="hint">Destroys the key of this record's epoch. Every record it encrypted becomes unreadable for good; the tree and all seals stay valid.</p>`;
+  }
   $("detail").innerHTML = html;
   $("tamper").onclick = async () => {
     await fetch(`/api/tamper/${idx}`, { method: "POST" });
+    select(idx);
+  };
+  if ($("erase")) $("erase").onclick = async () => {
+    await fetch(`/api/erase/${idx}`, { method: "POST" });
     select(idx);
   };
 }

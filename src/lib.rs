@@ -41,6 +41,7 @@ pub mod crypto;
 mod error;
 mod framing;
 pub mod http;
+pub mod keyring;
 pub mod log;
 pub mod seal;
 pub mod store;

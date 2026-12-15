@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use merkle_seal::crypto::Keys;
 use merkle_seal::seal::Sealer;
-use merkle_seal::{AuditLog, DekPolicy, store};
+use merkle_seal::{AuditLog, DekPolicy, keyring, store};
 use serde_json::json;
 
 use crate::fake::FakeSealer;
@@ -18,10 +18,21 @@ const POLICY: DekPolicy = DekPolicy {
 
 /// Opens a log on `dir/audit.db` with keys in `dir/keys`.
 async fn open(dir: &Path) -> AuditLog {
-    let pool = store::connect(&format!("sqlite://{}", dir.join("audit.db").display()))
-        .await
-        .expect("database");
     let keys = Keys::load_or_generate(&dir.join("keys")).expect("keys");
+
+    open_with(dir, keys).await
+}
+
+/// Opens the database `dir/audit.db`.
+async fn pool(dir: &Path) -> sqlx::SqlitePool {
+    store::connect(&format!("sqlite://{}", dir.join("audit.db").display()))
+        .await
+        .expect("database")
+}
+
+/// Opens a log on `dir/audit.db` with `keys`.
+async fn open_with(dir: &Path, keys: Keys) -> AuditLog {
+    let pool = pool(dir).await;
     let sealers: Vec<Arc<dyn Sealer>> = vec![Arc::new(FakeSealer)];
 
     AuditLog::open(pool, keys, sealers, POLICY)
@@ -221,6 +232,98 @@ async fn database_without_data_keys_does_not_open() {
         .err()
         .expect("open must fail");
     assert!(error.to_string().contains("reset the database"), "{error}");
+}
+
+#[tokio::test]
+async fn kek_rotation_keeps_records_readable_and_seals_valid() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 7).await;
+    log.seal_now().await.expect("seal");
+    drop(log);
+
+    let old = Keys::load(&dir.path().join("keys")).expect("keys");
+    let new = old.with_new_kek().expect("new kek");
+    let pool = pool(dir.path()).await;
+
+    let first = keyring::rotate_kek(&pool, &old, &new)
+        .await
+        .expect("rotate");
+    assert_eq!((first.rewrapped, first.already_new), (3, 0));
+    let again = keyring::rotate_kek(&pool, &old, &new)
+        .await
+        .expect("rotate again");
+    assert_eq!((again.rewrapped, again.already_new), (0, 3));
+
+    let log = open_with(dir.path(), new).await;
+    assert_eq!(log.open_audit().problems, Vec::<String>::new());
+    for idx in 0..7 {
+        assert!(
+            log.verify_record(idx).await.expect("verify").is_valid(),
+            "record {idx}"
+        );
+        assert_eq!(log.decrypt(idx).await.expect("decrypt")["i"], json!(idx));
+    }
+    drop(log);
+
+    // The old KEK no longer opens any data key, and the audit says why.
+    let stale = open_with(dir.path(), old).await;
+    assert_eq!(stale.open_audit().problems.len(), 3);
+    assert!(stale.decrypt(0).await.is_err());
+}
+
+#[tokio::test]
+async fn kek_rotation_refuses_another_signing_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 1).await;
+    drop(log);
+
+    let old = Keys::load(&dir.path().join("keys")).expect("keys");
+    let other = Keys::generate().expect("keys");
+
+    assert!(
+        keyring::rotate_kek(&pool(dir.path()).await, &old, &other)
+            .await
+            .is_err()
+    );
+    assert!(open(dir.path()).await.decrypt(0).await.is_ok());
+}
+
+#[tokio::test]
+async fn crypto_erased_epoch_is_unreadable_but_not_tampered() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 7).await;
+    log.seal_now().await.expect("seal");
+
+    assert!(log.erase_dek(1).await.expect("erase"));
+    assert!(!log.erase_dek(1).await.expect("erase again"));
+    // Data key 3 is the active key; the next append must start key 4.
+    assert!(log.erase_dek(3).await.expect("erase active"));
+    append(&log, 1).await;
+
+    let wrapped: Vec<u8> = sqlx::query_scalar("SELECT wrapped FROM deks WHERE id = 1")
+        .fetch_one(log.pool())
+        .await
+        .expect("wrapped");
+    assert_eq!(wrapped, Vec::<u8>::new());
+
+    drop(log);
+    let log = open(dir.path()).await;
+    assert_eq!(log.open_audit().problems, Vec::<String>::new());
+
+    for (idx, erased) in (0..).zip([true, true, true, false, false, false, true, false]) {
+        let v = log.verify_record(idx).await.expect("verify");
+        assert!(v.is_valid(), "record {idx}");
+        assert_eq!(v.dek_erased, erased, "record {idx}");
+        assert_eq!(log.decrypt(idx).await.is_ok(), !erased, "record {idx}");
+    }
+
+    assert!(matches!(
+        log.decrypt(0).await,
+        Err(merkle_seal::Error::KeyErased(1))
+    ));
 }
 
 #[tokio::test]

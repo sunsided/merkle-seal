@@ -75,6 +75,20 @@ impl Dek {
         Self::from_raw(id, &raw)
     }
 
+    /// Re-wraps the stored DEK `id`: unwraps it with the `old` KEK and wraps it for `new`.
+    ///
+    /// The data key itself does not change, so no record changes.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Crypto`] when the old wrap does not authenticate,
+    /// and [`Error::Key`] when the new KEK public key is invalid.
+    pub fn rewrap(id: u64, old: &Keys, new: &PublicKeys, wrapped: &[u8]) -> Result<Vec<u8>> {
+        let raw = kek::unwrap(old, &wrap_aad(id), wrapped)?;
+
+        kek::wrap(new, &wrap_aad(id), &raw)
+    }
+
     /// Returns the id of the key.
     #[must_use]
     pub fn id(&self) -> u64 {
@@ -191,6 +205,20 @@ mod tests {
         assert_eq!(envelope.len(), HEADER_LEN + 12 + 5 + 16);
 
         let again = Dek::unwrap(7, &keys, &wrapped).expect("unwrap");
+        assert_eq!(again.decrypt(b"aad", &envelope).expect("decrypt"), b"hello");
+    }
+
+    #[test]
+    fn rewrapped_key_opens_only_with_the_new_kek() {
+        let old = Keys::generate().expect("keys");
+        let new = old.with_new_kek().expect("rotate");
+        let (dek, wrapped) = Dek::generate(1, old.public()).expect("generate");
+        let envelope = dek.encrypt(b"aad", b"hello").expect("encrypt");
+
+        let rewrapped = Dek::rewrap(1, &old, new.public(), &wrapped).expect("rewrap");
+
+        assert!(Dek::unwrap(1, &old, &rewrapped).is_err());
+        let again = Dek::unwrap(1, &new, &rewrapped).expect("unwrap");
         assert_eq!(again.decrypt(b"aad", &envelope).expect("decrypt"), b"hello");
     }
 

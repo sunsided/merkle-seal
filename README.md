@@ -87,7 +87,9 @@ erDiagram
     deks {
         INTEGER id PK "named in the envelope header"
         TEXT created_at "RFC 3339 UTC, ms"
-        BLOB wrapped "DEK wrapped by the KEK (ML-KEM-768 + X25519)"
+        BLOB wrapped "DEK wrapped by the KEK; empty once erased"
+        BLOB kek_id "SHA-384 id of the wrapping KEK"
+        TEXT erased_at "set by crypto-erasure"
     }
     deks ||..o{ records : "encrypts (id in envelope)"
     seals ||--o{ seal_proofs : "anchored by"
@@ -167,6 +169,75 @@ bytes:
 leaf = SHA-384(0x00 ‖ u64be(idx) ‖ lp(created_at) ‖ lp(kind) ‖ lp(envelope))   lp = u32be length ‖ bytes
 ```
 
+## Key lifecycle
+
+Old records stay readable across every DEK rotation: no DEK is ever deleted by rotation. To
+decrypt record N, the log reads the DEK id from the envelope header, loads that row from
+`deks`, unwraps it with the KEK, and decrypts the record. So a record stays readable as long
+as its `deks` row and the KEK exist. The two operations below change exactly one of these.
+
+### KEK rotation (re-wrap)
+
+Replaces the KEK and keeps every record readable. Use it on a schedule, when staff with key
+access leave, or when you move the KEK into an HSM.
+
+```sh
+# stop the service first
+task keys:rotate          # or: cargo run --example keyctl -- rotate-kek
+task keys:list            # every live DEK must show "wrapped by current KEK"
+# start the service, check the startup audit, then destroy demo-keys.retired-<time>/
+```
+
+What happens (`merkle_seal::keyring::rotate_kek`):
+
+1. A new KEK is created with the **same ML-DSA signing key** (`Keys::with_new_kek`). Old seals
+   stay verifiable. The rotation refuses keys with another signing key.
+2. Each DEK is unwrapped with the old KEK and wrapped for the new KEK. All rows change in
+   **one transaction**, so the table never holds a half-finished rotation. `deks.kek_id`
+   records which KEK wrapped each row.
+3. Records, leaf hashes, roots and seals do not change. The work is one ML-KEM operation per
+   DEK (one per epoch), not one per record.
+4. `keyctl` stages the new keys in `<KEYS>.new` first, and moves the old ones to
+   `<KEYS>.retired-<unix time>` only after the commit. Each step is safe to repeat after a
+   crash, and a second rotation skips rows that the new KEK wrapped already.
+
+If a log keeps running with the old KEK during a rotation, it wraps its next DEK with the old
+KEK. The startup audit then reports "data key N is wrapped by another KEK". Run the rotation
+again with the retired keys to fix it, before you destroy them.
+
+A rotation does not help against a KEK that has already leaked: an attacker who unwrapped a
+DEK keeps it. Re-encrypting the records themselves would change their bytes, their leaves and
+every seal. In a sealed append-only log the ciphertext is final, so protect the KEK.
+
+### Crypto-erasure
+
+Destroys one DEK, so every record of its epoch becomes unreadable for good, for example to
+meet a deletion request or a retention period. The audit trail stays intact: the rows, leaf
+hashes and seals do not change, and verification reports these records as **Erased**, not as
+**Tampered**.
+
+```sh
+task dek:erase ID=3       # stop the service first; or: cargo run --example keyctl -- erase-dek 3
+```
+
+In the live demo, the inspector has a **Crypto-erase data key N** button
+(`AuditLog::erase_dek`, safe while the log runs). What happens:
+
+1. Under the append lock, the log stops using the key. If it is the active DEK, the next
+   append starts a new one.
+2. `deks.wrapped` is cleared and `erased_at` is set. The database runs with
+   `PRAGMA secure_delete = ON` and truncates its WAL afterwards, so this database file keeps no
+   copy of the wrapped key.
+3. `decrypt` returns `Error::KeyErased(id)`. `Verification::dek_erased` is true, and
+   `is_valid()` accepts the record when its leaf and seal check out.
+
+The erasure unit is one epoch: with the default policy, up to 1024 records or one hour. To
+erase smaller units, use a smaller `DekPolicy`. Erasure covers this database file only.
+**Backups, replicas and file system snapshots still hold the wrapped key**; they become
+irrelevant only once you also rotate the KEK and destroy the retired keys. The erasure itself
+is not signed, so someone with write access can erase keys too. That destroys data, but it
+cannot change a record or forge one.
+
 ## Library
 
 ```rust
@@ -199,11 +270,12 @@ Polls [Open-Meteo](https://open-meteo.com) (no key) for five cities every 30 s (
 calls/day, under the free 10k/day cap), one encrypted record per city. The page shows the
 tree growing, seal markers with ML-DSA / TSA / OTS badges, and per-leaf verification with
 the inclusion path highlighted on the tree as it was sealed. **Tamper** flips one byte in
-the database to show detection.
+the database to show detection. **Crypto-erase data key N** destroys the key of the selected
+record's epoch.
 
 Env: `PORT`, `POLL_SECS`, `DB` (default `weather.db`), `KEYS` (default `demo-keys/`).
-The demo binds to `127.0.0.1` only and has no authentication (the tamper endpoint writes to
-the database).
+The demo binds to `127.0.0.1` only and has no authentication (the tamper and erase endpoints
+write to the database).
 
 ## Verify seals independently
 
@@ -228,5 +300,6 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.
 - One `AuditLog` per database (single writer).
-- No API yet to re-wrap DEKs under a new KEK, or to shred a DEK (crypto-erase one epoch).
+- Crypto-erasure works per DEK epoch, and does not reach backups (see [Key lifecycle](#key-lifecycle)).
+- Unwrapped keys are not zeroized in memory.
 - Databases from before DEK support (envelope v1) do not open; reset them (`task demo:reset`).

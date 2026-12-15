@@ -146,6 +146,10 @@ pub struct BindingCheck {
 
 /// Result of [`crate::AuditLog::verify_record`].
 #[derive(Debug, Clone, Serialize)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "each flag is one independent check result, sent as a JSON field to the UI"
+)]
 pub struct Verification {
     /// Index of the record.
     pub idx: u64,
@@ -155,6 +159,9 @@ pub struct Verification {
     pub decrypts: bool,
     /// Id of the data key that the envelope header names, when the header parses.
     pub dek_id: Option<u64>,
+    /// The data key was crypto-erased on purpose. The record cannot be
+    /// decrypted, but it is not tampered.
+    pub dek_erased: bool,
     /// Checks of the first seal that covers the record, when one exists.
     pub seal: Option<SealCheck>,
     /// Inclusion proof against the sealed root, leaf level first, as hex.
@@ -165,7 +172,7 @@ pub struct Verification {
 
 impl Verification {
     /// Returns true when the record is intact. An unsealed record is intact
-    /// when it matches its leaf and decrypts.
+    /// when it matches its leaf and decrypts, or its data key was crypto-erased.
     #[must_use]
     pub fn is_valid(&self) -> bool {
         let sealed_ok = self
@@ -173,7 +180,7 @@ impl Verification {
             .as_ref()
             .is_none_or(|s| s.is_valid() && self.inclusion_valid);
 
-        self.leaf_matches && self.decrypts && sealed_ok
+        self.leaf_matches && (self.decrypts || self.dek_erased) && sealed_ok
     }
 }
 

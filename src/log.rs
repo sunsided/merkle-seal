@@ -166,6 +166,8 @@ impl AuditLog {
             ));
         }
 
+        store::fill_missing_kek_ids(&pool, &keys.public().kek_id()).await?;
+
         let leaves: Vec<Hash> = rows.iter().map(leaf_of).collect();
         let sealed_size = store::seals(&pool).await?.last().map_or(0, |s| s.tree_size);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -297,7 +299,8 @@ impl AuditLog {
         if slot.active.as_ref().is_none_or(|a| a.is_spent(&policy)) {
             let id = slot.next_id;
             let (dek, wrapped) = Dek::generate(id, self.inner.keys.public())?;
-            store::insert_dek(&self.inner.pool, id, &now_rfc3339(), &wrapped).await?;
+            let kek_id = self.inner.keys.public().kek_id();
+            store::insert_dek(&self.inner.pool, id, &now_rfc3339(), &wrapped, &kek_id).await?;
             slot.next_id = id
                 .checked_add(1)
                 .ok_or_else(|| Error::Format("DEK ids exhausted".into()))?;
@@ -317,23 +320,63 @@ impl AuditLog {
     }
 
     /// Decrypts the envelope of a row: loads its DEK, unwraps it with the KEK, then opens the record.
+    ///
+    /// Returns [`Error::KeyErased`] when the DEK was crypto-erased.
     async fn decrypt_row(&self, row: &RecordRow) -> Result<Vec<u8>> {
         let id = dek::key_id(&row.envelope)?;
-        let wrapped = store::dek(&self.inner.pool, id)
+        let stored = store::dek(&self.inner.pool, id)
             .await?
             .ok_or_else(|| Error::Format(format!("data key {id} is missing")))?;
 
-        Dek::unwrap(id, &self.inner.keys, &wrapped)?.decrypt(
+        if stored.erased_at.is_some() {
+            return Err(Error::KeyErased(id));
+        }
+
+        Dek::unwrap(id, &self.inner.keys, &stored.wrapped)?.decrypt(
             &record_aad(row.idx, &row.created_at, &row.kind),
             &row.envelope,
         )
+    }
+
+    /// Crypto-erases data key `id`: all records of its epoch become unreadable for good.
+    ///
+    /// The records, their leaf hashes and all seals stay as they are, so the
+    /// log still verifies. Verification reports these records as erased, not
+    /// as tampered. When `id` is the key in use, the next append starts a new
+    /// key. The database runs with `secure_delete` and flushes its WAL, so
+    /// this file keeps no copy of the wrapped key. Backups still do.
+    ///
+    /// Returns false when no such key exists or it was erased already.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] when the update fails.
+    pub async fn erase_dek(&self, id: u64) -> Result<bool> {
+        // Hold the append lock, so no append uses the key while it goes away.
+        let leaves = self.inner.leaves.lock().await;
+        let mut slot = self.inner.dek.lock().await;
+
+        if slot.active.as_ref().is_some_and(|a| a.dek.id() == id) {
+            slot.active = None;
+        }
+
+        let erased = store::erase_dek(&self.inner.pool, id, &now_rfc3339()).await?;
+        drop(slot);
+        drop(leaves);
+
+        if erased {
+            tracing::warn!(dek_id = id, "crypto-erased a data key");
+        }
+
+        Ok(erased)
     }
 
     /// Decrypts the payload of record `idx`.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::NotFound`] for an unknown index, [`Error::Crypto`] when
+    /// Returns [`Error::NotFound`] for an unknown index, [`Error::KeyErased`]
+    /// when its data key was crypto-erased, [`Error::Crypto`] when
     /// the envelope does not decrypt, and [`Error::Json`] for invalid JSON.
     pub async fn decrypt(&self, idx: u64) -> Result<serde_json::Value> {
         let row = store::record(&self.inner.pool, idx)

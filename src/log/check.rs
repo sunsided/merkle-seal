@@ -32,13 +32,16 @@ impl AuditLog {
             let leaves = self.inner.leaves.lock().await;
             usize::try_from(idx).ok().and_then(|i| leaves.get(i)) == Some(&leaf)
         };
-        let decrypts = self.decrypt_row(&row).await.is_ok();
+        let decrypted = self.decrypt_row(&row).await;
+        let decrypts = decrypted.is_ok();
+        let dek_erased = matches!(decrypted, Err(Error::KeyErased(_)));
 
         let mut verification = Verification {
             idx,
             leaf_matches,
             decrypts,
             dek_id: dek::key_id(&row.envelope).ok(),
+            dek_erased,
             seal: None,
             inclusion_path: Vec::new(),
             inclusion_valid: false,
@@ -104,6 +107,7 @@ impl AuditLog {
         let proofs = store::proofs(&self.inner.pool, false).await?;
 
         let mut problems = self.compare_with_memory(&fresh).await;
+        problems.extend(self.keyring_problems().await?);
 
         for seal in &seals {
             problems.extend(describe_problems(&self.check_seal(seal, &fresh, &proofs)));
@@ -124,6 +128,26 @@ impl AuditLog {
         }
 
         Ok(report)
+    }
+
+    /// Lists data keys that the current KEK cannot unwrap, because another KEK wrapped them.
+    ///
+    /// This happens when a KEK rotation ran while this log was writing.
+    async fn keyring_problems(&self) -> Result<Vec<String>> {
+        let current = self.inner.keys.public().kek_id();
+
+        Ok(store::deks(&self.inner.pool)
+            .await?
+            .iter()
+            .filter(|k| k.erased_at.is_none() && k.kek_id != current)
+            .map(|k| {
+                format!(
+                    "data key {} is wrapped by another KEK ({}…); run the KEK rotation again with that KEK",
+                    k.id,
+                    hex::encode(k.kek_id.get(..8).unwrap_or_default())
+                )
+            })
+            .collect())
     }
 
     /// Lists records whose current hash differs from the in-memory leaf.

@@ -133,6 +133,7 @@ fn router(app: App) -> Router {
         .route("/api/pubkeys", get(pubkeys))
         .route("/api/download/seal/{id}/{file}", get(download))
         .route("/api/tamper/{idx}", post(tamper))
+        .route("/api/erase/{idx}", post(erase))
         .with_state(app)
 }
 
@@ -281,6 +282,19 @@ async fn tamper(State(app): State<App>, Path(idx): Path<u64>) -> Result<Response
         .await
         .map_err(Error::from)?;
     tracing::warn!(idx, "demo tamper: flipped one envelope byte");
+
+    Ok(Json(app.log.verify_record(idx).await?).into_response())
+}
+
+/// Crypto-erases the data key of record `idx`, then verifies the record.
+///
+/// All records of that key's epoch become unreadable for good.
+async fn erase(State(app): State<App>, Path(idx): Path<u64>) -> Result<Response, AppError> {
+    let Some(dek_id) = app.log.verify_record(idx).await?.dek_id else {
+        return Ok(StatusCode::CONFLICT.into_response());
+    };
+
+    app.log.erase_dek(dek_id).await?;
 
     Ok(Json(app.log.verify_record(idx).await?).into_response())
 }
