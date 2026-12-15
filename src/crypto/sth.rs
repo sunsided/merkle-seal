@@ -1,0 +1,122 @@
+//! Signed tree heads: the operator signs `(tree size, root, time)` with ML-DSA-65.
+//!
+//! External timestamps prove when a root existed. The signed tree head proves
+//! who committed to the root. ML-DSA-65 (FIPS 204) is a post-quantum scheme.
+
+use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, Signer as _, Verifier as _, VerifyingKey};
+
+use super::keys::Keys;
+use crate::tree::Hash;
+
+/// Domain separation label of the signed message.
+const LABEL: &[u8] = b"merkle-seal sth v1";
+
+/// Builds the exact message that the operator signs.
+#[must_use]
+pub fn message(tree_size: u64, root: &Hash, created_at: &str) -> Vec<u8> {
+    let mut msg = Vec::with_capacity(LABEL.len() + 8 + root.len() + 4 + created_at.len());
+    msg.extend_from_slice(LABEL);
+    msg.extend_from_slice(&tree_size.to_be_bytes());
+    msg.extend_from_slice(root);
+    crate::framing::put_bytes(&mut msg, created_at.as_bytes());
+
+    msg
+}
+
+/// Signs a tree head and returns the encoded signature (3309 bytes).
+#[must_use]
+pub fn sign(keys: &Keys, tree_size: u64, root: &Hash, created_at: &str) -> Vec<u8> {
+    let signature: Signature<MlDsa65> = keys.signing().sign(&message(tree_size, root, created_at));
+
+    signature.encode().to_vec()
+}
+
+/// Verifies a tree head signature with the operator key in `keys`.
+#[must_use]
+pub fn verify(
+    keys: &Keys,
+    tree_size: u64,
+    root: &Hash,
+    created_at: &str,
+    signature: &[u8],
+) -> bool {
+    verify_with(&keys.verifying(), tree_size, root, created_at, signature)
+}
+
+/// Verifies a tree head signature with an encoded ML-DSA-65 public key.
+///
+/// Third-party verifiers use this function with the published key.
+#[must_use]
+pub fn verify_with_public(
+    public_key: &[u8],
+    tree_size: u64,
+    root: &Hash,
+    created_at: &str,
+    signature: &[u8],
+) -> bool {
+    let Ok(encoded) = EncodedVerifyingKey::<MlDsa65>::try_from(public_key) else {
+        return false;
+    };
+
+    verify_with(
+        &VerifyingKey::decode(&encoded),
+        tree_size,
+        root,
+        created_at,
+        signature,
+    )
+}
+
+/// Verifies a tree head signature with a decoded key.
+fn verify_with(
+    key: &VerifyingKey<MlDsa65>,
+    tree_size: u64,
+    root: &Hash,
+    created_at: &str,
+    signature: &[u8],
+) -> bool {
+    let Ok(signature) = Signature::<MlDsa65>::try_from(signature) else {
+        return false;
+    };
+
+    key.verify(&message(tree_size, root, created_at), &signature)
+        .is_ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{sign, verify, verify_with_public};
+    use crate::crypto::Keys;
+
+    #[test]
+    fn signature_verifies_and_binds_every_field() {
+        let keys = Keys::generate().expect("keys");
+        let root = [7u8; 48];
+        let sig = sign(&keys, 10, &root, "2026-01-01T00:00:00.000Z");
+
+        assert!(verify(&keys, 10, &root, "2026-01-01T00:00:00.000Z", &sig));
+        assert!(verify_with_public(
+            &keys.public().ml_dsa_65,
+            10,
+            &root,
+            "2026-01-01T00:00:00.000Z",
+            &sig
+        ));
+        assert!(!verify(&keys, 11, &root, "2026-01-01T00:00:00.000Z", &sig));
+        assert!(!verify(
+            &keys,
+            10,
+            &[8u8; 48],
+            "2026-01-01T00:00:00.000Z",
+            &sig
+        ));
+        assert!(!verify(&keys, 10, &root, "2026-01-01T00:00:00.001Z", &sig));
+        assert!(!verify(
+            &keys,
+            10,
+            &root,
+            "2026-01-01T00:00:00.000Z",
+            &sig[1..]
+        ));
+    }
+}

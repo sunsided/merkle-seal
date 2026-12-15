@@ -1,0 +1,101 @@
+version: '3'
+
+vars:
+  PROFILE: '{{ .PROFILE | default "debug" }}'
+  PROFILE_FLAG: '{{ if eq .PROFILE "release" }}--release{{ end }}'
+
+tasks:
+  default:
+    cmds:
+      - task --list --sort=none
+    silent: true
+
+  build:
+    desc: Build the library, tests and the weather demo (PROFILE=release for optimized)
+    preconditions: &cargo
+      - sh: command -v cargo
+        msg: "cargo not found — install Rust from https://rustup.rs/"
+    cmds:
+      - cargo build --all-targets {{.PROFILE_FLAG}}
+
+  run:
+    desc: Run the live weather demo at http://127.0.0.1:$PORT (PORT, POLL_SECS, DB, KEYS)
+    aliases: [demo]
+    preconditions: *cargo
+    env:
+      PORT: '{{ .PORT | default "3000" }}'
+      POLL_SECS: '{{ .POLL_SECS | default "30" }}'
+    cmds:
+      - cargo run --example weather {{.PROFILE_FLAG}}
+
+  test:
+    desc: Run unit, integration and doc tests
+    preconditions: *cargo
+    cmds:
+      - cargo test {{.CLI_ARGS}}
+
+  fmt:
+    desc: Format all Rust code
+    aliases: [format]
+    preconditions: *cargo
+    cmds:
+      - cargo fmt
+
+  fmt:check:
+    desc: Check formatting without changing files
+    preconditions: *cargo
+    cmds:
+      - cargo fmt --check
+
+  lint:
+    desc: Run clippy (pedantic, warnings are errors)
+    preconditions: *cargo
+    cmds:
+      - cargo clippy --all-targets -- -D warnings
+
+  lint:fix:
+    desc: Apply clippy suggestions
+    aliases: [fix]
+    preconditions: *cargo
+    cmds:
+      - cargo clippy --all-targets --fix --allow-dirty -- -D warnings
+
+  docs:
+    desc: Build API docs, private items included
+    preconditions: *cargo
+    env:
+      RUSTDOCFLAGS: -D warnings
+    cmds:
+      - cargo doc --no-deps --document-private-items
+
+  docs:open:
+    desc: Build API docs and open them in the browser
+    preconditions: *cargo
+    cmds:
+      - cargo doc --no-deps --document-private-items --open
+
+  check:
+    desc: All static checks (format, lint, docs)
+    cmds:
+      - task: fmt:check
+      - task: lint
+      - task: docs
+
+  ci:
+    desc: Full CI sequence (checks and tests)
+    cmds:
+      - task: check
+      - task: test
+
+  clean:
+    desc: Remove build output
+    preconditions: *cargo
+    cmds:
+      - cargo clean
+
+  demo:reset:
+    desc: Delete the demo database and demo keys (seals and records are lost)
+    prompt: "This deletes weather.db and demo-keys/ — all demo records, seals and keys. Continue?"
+    cmds:
+      - rm -f weather.db weather.db-shm weather.db-wal
+      - rm -rf demo-keys

@@ -1,0 +1,160 @@
+//! Minimal DER reader: just enough to walk a time-stamp response.
+//!
+//! The reader supports single-byte tags and definite lengths of at most
+//! four bytes. It rejects all other encodings.
+
+use crate::{Error, Result};
+
+/// Tag of `INTEGER`.
+pub const INTEGER: u8 = 0x02;
+
+/// Tag of `OCTET STRING`.
+pub const OCTET_STRING: u8 = 0x04;
+
+/// Tag of `OBJECT IDENTIFIER`.
+pub const OID: u8 = 0x06;
+
+/// Tag of `GeneralizedTime`.
+pub const GENERALIZED_TIME: u8 = 0x18;
+
+/// Tag of `SEQUENCE`.
+pub const SEQUENCE: u8 = 0x30;
+
+/// Tag of `SET`.
+pub const SET: u8 = 0x31;
+
+/// Tag of `[0] EXPLICIT` (context-specific, constructed).
+pub const CONTEXT_0: u8 = 0xa0;
+
+/// A cursor over a sequence of DER elements.
+#[derive(Debug, Clone, Copy)]
+pub struct Reader<'a> {
+    /// Bytes that are not read yet.
+    input: &'a [u8],
+}
+
+impl<'a> Reader<'a> {
+    /// Creates a reader over `input`.
+    #[must_use]
+    pub fn new(input: &'a [u8]) -> Self {
+        Self { input }
+    }
+
+    /// Returns the tag of the next element without reading it.
+    #[must_use]
+    pub fn peek_tag(&self) -> Option<u8> {
+        self.input.first().copied()
+    }
+
+    /// Reads the next element and returns its tag and contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for a truncated element, a multi-byte tag,
+    /// an indefinite length or a length longer than four bytes.
+    pub fn any(&mut self) -> Result<(u8, &'a [u8])> {
+        let [tag, first_len, rest @ ..] = self.input else {
+            return Err(malformed("element header"));
+        };
+
+        if tag & 0x1f == 0x1f {
+            return Err(malformed("multi-byte tag"));
+        }
+
+        let (len, rest) = read_length(*first_len, rest)?;
+
+        if rest.len() < len {
+            return Err(malformed("element contents"));
+        }
+
+        let (contents, rest) = rest.split_at(len);
+        self.input = rest;
+
+        Ok((*tag, contents))
+    }
+
+    /// Reads the next element and checks that its tag is `tag`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for a malformed element or a different tag.
+    pub fn expect(&mut self, tag: u8) -> Result<&'a [u8]> {
+        let (actual, contents) = self.any()?;
+
+        if actual != tag {
+            return Err(Error::Format(format!(
+                "expected DER tag 0x{tag:02x}, found 0x{actual:02x}"
+            )));
+        }
+
+        Ok(contents)
+    }
+
+    /// Reads a constructed element with tag `tag` and returns a reader over its contents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for a malformed element or a different tag.
+    pub fn nested(&mut self, tag: u8) -> Result<Reader<'a>> {
+        Ok(Reader::new(self.expect(tag)?))
+    }
+}
+
+/// Decodes a DER length that starts with `first`.
+fn read_length(first: u8, rest: &[u8]) -> Result<(usize, &[u8])> {
+    if first < 0x80 {
+        return Ok((usize::from(first), rest));
+    }
+
+    let count = usize::from(first & 0x7f);
+
+    if count == 0 || count > 4 || rest.len() < count {
+        return Err(malformed("element length"));
+    }
+
+    let (len_bytes, rest) = rest.split_at(count);
+    let len = len_bytes
+        .iter()
+        .fold(0usize, |acc, b| (acc << 8) | usize::from(*b));
+
+    Ok((len, rest))
+}
+
+/// Builds a format error for a DER structure.
+fn malformed(what: &str) -> Error {
+    Error::Format(format!("malformed DER {what}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{INTEGER, Reader, SEQUENCE};
+
+    #[test]
+    fn reads_nested_short_and_long_forms() {
+        let mut long = vec![0x04, 0x81, 0x80];
+        long.extend_from_slice(&[7u8; 0x80]);
+        let input = [&[SEQUENCE, 0x03, INTEGER, 0x01, 0x05][..], &long].concat();
+
+        let mut reader = Reader::new(&input);
+        let mut seq = reader.nested(SEQUENCE).expect("sequence");
+
+        assert_eq!(seq.expect(INTEGER).expect("integer"), [5]);
+        assert!(seq.peek_tag().is_none());
+        assert_eq!(reader.expect(0x04).expect("octets").len(), 0x80);
+        assert!(reader.peek_tag().is_none());
+    }
+
+    #[test]
+    fn rejects_bad_encodings() {
+        assert!(Reader::new(&[SEQUENCE]).any().is_err());
+        assert!(Reader::new(&[SEQUENCE, 0x80]).any().is_err());
+        assert!(Reader::new(&[SEQUENCE, 0x85, 1, 1, 1, 1, 1]).any().is_err());
+        assert!(Reader::new(&[SEQUENCE, 0x05, 0x00]).any().is_err());
+        assert!(Reader::new(&[0x1f, 0x01, 0x00]).any().is_err());
+        assert!(
+            Reader::new(&[INTEGER, 0x01, 0x00])
+                .expect(SEQUENCE)
+                .is_err()
+        );
+    }
+}

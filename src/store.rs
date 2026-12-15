@@ -1,0 +1,232 @@
+//! SQLite persistence for records, seals and external proofs.
+//!
+//! The store holds data only. It does not trust or check anything: the
+//! audit log re-hashes every row it reads.
+
+use std::str::FromStr as _;
+
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
+use sqlx::{Row as _, SqlitePool};
+
+use crate::seal::{Attestation, Status};
+use crate::{Error, Result};
+
+/// One stored record, exactly as in the database.
+#[derive(Debug, Clone)]
+pub struct RecordRow {
+    /// Position in the log, starting at 0.
+    pub idx: u64,
+    /// Creation time, RFC 3339 UTC with milliseconds.
+    pub created_at: String,
+    /// Record type, for example `"weather"`.
+    pub kind: String,
+    /// Encrypted payload, see [`crate::crypto::envelope`].
+    pub envelope: Vec<u8>,
+    /// Leaf hash at insert time. For display only; never trusted.
+    pub leaf_hash: Vec<u8>,
+}
+
+/// One stored signed tree head.
+#[derive(Debug, Clone)]
+pub struct SealRow {
+    /// Database id of the seal.
+    pub id: i64,
+    /// Number of leaves that the root covers.
+    pub tree_size: u64,
+    /// Merkle root, as stored. Trusted only after the signature check.
+    pub root: Vec<u8>,
+    /// Seal time, RFC 3339 UTC with milliseconds.
+    pub created_at: String,
+    /// ML-DSA-65 signature over the tree head.
+    pub sth_sig: Vec<u8>,
+}
+
+/// One stored external proof.
+#[derive(Debug, Clone)]
+pub struct ProofRow {
+    /// Database id of the seal that the proof belongs to.
+    pub seal_id: i64,
+    /// Backend name, for example `"ots"`.
+    pub backend: String,
+    /// Progress of the proof.
+    pub status: Status,
+    /// Proof bytes. Empty for a failed proof.
+    pub proof: Vec<u8>,
+    /// Time that the service attests, when known.
+    pub attested_time: Option<String>,
+    /// Human-readable detail.
+    pub detail: Option<String>,
+}
+
+/// Opens or creates the SQLite database at `url` and runs the migrations.
+///
+/// `url` has the form `sqlite://path/to/file.db`.
+///
+/// # Errors
+///
+/// Returns [`Error::Db`] when the database cannot be opened, and
+/// [`Error::Migrate`] when a migration fails.
+pub async fn connect(url: &str) -> Result<SqlitePool> {
+    let options = SqliteConnectOptions::from_str(url)?
+        .create_if_missing(true)
+        .journal_mode(SqliteJournalMode::Wal);
+    let pool = SqlitePoolOptions::new()
+        .max_connections(4)
+        .connect_with(options)
+        .await?;
+
+    sqlx::migrate!("./migrations").run(&pool).await?;
+
+    Ok(pool)
+}
+
+/// Inserts one record.
+pub(crate) async fn insert_record(pool: &SqlitePool, row: &RecordRow) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO records (idx, created_at, kind, envelope, leaf_hash) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(to_i64(row.idx)?)
+    .bind(&row.created_at)
+    .bind(&row.kind)
+    .bind(&row.envelope)
+    .bind(&row.leaf_hash)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Loads the records with `idx < limit`, or all records when `limit` is `None`, in log order.
+pub(crate) async fn records(pool: &SqlitePool, limit: Option<u64>) -> Result<Vec<RecordRow>> {
+    let limit = limit.map_or(Ok(i64::MAX), to_i64)?;
+
+    sqlx::query(
+        "SELECT idx, created_at, kind, envelope, leaf_hash FROM records WHERE idx < ? ORDER BY idx",
+    )
+    .bind(limit)
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(record_from_row)
+    .collect()
+}
+
+/// Loads one record.
+pub(crate) async fn record(pool: &SqlitePool, idx: u64) -> Result<Option<RecordRow>> {
+    sqlx::query("SELECT idx, created_at, kind, envelope, leaf_hash FROM records WHERE idx = ?")
+        .bind(to_i64(idx)?)
+        .fetch_optional(pool)
+        .await?
+        .as_ref()
+        .map(record_from_row)
+        .transpose()
+}
+
+/// Converts a database row into a [`RecordRow`].
+fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RecordRow> {
+    Ok(RecordRow {
+        idx: to_u64(row.try_get("idx")?)?,
+        created_at: row.try_get("created_at")?,
+        kind: row.try_get("kind")?,
+        envelope: row.try_get("envelope")?,
+        leaf_hash: row.try_get("leaf_hash")?,
+    })
+}
+
+/// Inserts a signed tree head and returns its id.
+pub(crate) async fn insert_seal(
+    pool: &SqlitePool,
+    tree_size: u64,
+    root: &[u8],
+    created_at: &str,
+    sth_sig: &[u8],
+) -> Result<i64> {
+    let id = sqlx::query(
+        "INSERT INTO seals (tree_size, root, created_at, sth_sig) VALUES (?, ?, ?, ?) RETURNING id",
+    )
+    .bind(to_i64(tree_size)?)
+    .bind(root)
+    .bind(created_at)
+    .bind(sth_sig)
+    .fetch_one(pool)
+    .await?
+    .try_get("id")?;
+
+    Ok(id)
+}
+
+/// Loads all signed tree heads, ordered by tree size.
+pub(crate) async fn seals(pool: &SqlitePool) -> Result<Vec<SealRow>> {
+    sqlx::query("SELECT id, tree_size, root, created_at, sth_sig FROM seals ORDER BY tree_size")
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(SealRow {
+                id: row.try_get("id")?,
+                tree_size: to_u64(row.try_get("tree_size")?)?,
+                root: row.try_get("root")?,
+                created_at: row.try_get("created_at")?,
+                sth_sig: row.try_get("sth_sig")?,
+            })
+        })
+        .collect()
+}
+
+/// Inserts or replaces the proof of `backend` for seal `seal_id`.
+pub(crate) async fn upsert_proof(
+    pool: &SqlitePool,
+    seal_id: i64,
+    backend: &str,
+    attestation: &Attestation,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT OR REPLACE INTO seal_proofs (seal_id, backend, status, proof, attested_time, detail)
+         VALUES (?, ?, ?, ?, ?, ?)",
+    )
+    .bind(seal_id)
+    .bind(backend)
+    .bind(attestation.status.as_str())
+    .bind(&attestation.proof)
+    .bind(&attestation.attested_time)
+    .bind(&attestation.detail)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Loads all proofs, or only the pending ones.
+pub(crate) async fn proofs(pool: &SqlitePool, only_pending: bool) -> Result<Vec<ProofRow>> {
+    let sql = if only_pending {
+        "SELECT * FROM seal_proofs WHERE status = 'pending' ORDER BY seal_id, backend"
+    } else {
+        "SELECT * FROM seal_proofs ORDER BY seal_id, backend"
+    };
+
+    sqlx::query(sql)
+        .fetch_all(pool)
+        .await?
+        .iter()
+        .map(|row| {
+            Ok(ProofRow {
+                seal_id: row.try_get("seal_id")?,
+                backend: row.try_get("backend")?,
+                status: Status::parse(row.try_get("status")?),
+                proof: row.try_get("proof")?,
+                attested_time: row.try_get("attested_time")?,
+                detail: row.try_get("detail")?,
+            })
+        })
+        .collect()
+}
+
+/// Converts a log position to the SQLite integer type.
+fn to_i64(value: u64) -> Result<i64> {
+    i64::try_from(value).map_err(|_| Error::Format(format!("value {value} exceeds i64")))
+}
+
+/// Converts a SQLite integer to a log position.
+fn to_u64(value: i64) -> Result<u64> {
+    u64::try_from(value).map_err(|_| Error::Format(format!("negative value {value} in database")))
+}

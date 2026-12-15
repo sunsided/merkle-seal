@@ -1,0 +1,246 @@
+//! Integrity checks: per-record verification and the full audit.
+
+use super::types::{AuditReport, BindingCheck, SealCheck, SealInfo, Verification};
+use super::{AuditLog, Event, decrypt_row, leaf_of};
+use crate::crypto::sth;
+use crate::seal::Status;
+use crate::store::{self, ProofRow, SealRow};
+use crate::tree::{self, Hash, Sha384};
+use crate::{Error, Result};
+
+impl AuditLog {
+    /// Verifies record `idx` from the database up to its external anchors.
+    ///
+    /// The check re-hashes the row, decrypts it, and takes the first seal
+    /// that covers it. For that seal it checks the ML-DSA signature, the
+    /// external proof bindings, the root recomputed from all current rows,
+    /// and the inclusion proof. An invalid result also emits
+    /// [`Event::TamperDetected`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::NotFound`] for an unknown index and [`Error::Db`]
+    /// when the database fails.
+    pub async fn verify_record(&self, idx: u64) -> Result<Verification> {
+        let row = store::record(&self.inner.pool, idx)
+            .await?
+            .ok_or(Error::NotFound(idx))?;
+        let leaf = leaf_of(&row);
+
+        let leaf_matches = {
+            let leaves = self.inner.leaves.lock().await;
+            usize::try_from(idx).ok().and_then(|i| leaves.get(i)) == Some(&leaf)
+        };
+        let decrypts = decrypt_row(&self.inner.keys, &row).is_ok();
+
+        let mut verification = Verification {
+            idx,
+            leaf_matches,
+            decrypts,
+            seal: None,
+            inclusion_path: Vec::new(),
+            inclusion_valid: false,
+        };
+
+        let seals = store::seals(&self.inner.pool).await?;
+
+        if let Some(seal) = seals.iter().find(|s| s.tree_size > idx) {
+            self.add_seal_checks(&mut verification, &leaf, seal).await?;
+        }
+
+        if !verification.is_valid() {
+            self.emit(Event::TamperDetected {
+                idx: Some(idx),
+                problems: vec![format!("record {idx} failed verification")],
+            });
+        }
+
+        Ok(verification)
+    }
+
+    /// Adds the seal checks and the inclusion proof to `verification`.
+    async fn add_seal_checks(
+        &self,
+        verification: &mut Verification,
+        leaf: &Hash,
+        seal: &SealRow,
+    ) -> Result<()> {
+        let fresh = self.fresh_leaves(Some(seal.tree_size)).await?;
+        let proofs = store::proofs(&self.inner.pool, false).await?;
+        let check = self.check_seal(seal, &fresh, &proofs);
+
+        let idx = verification.idx;
+        let path = usize::try_from(idx)
+            .ok()
+            .zip(usize::try_from(seal.tree_size).ok())
+            .and_then(|(i, n)| tree::inclusion_proof::<Sha384>(&fresh, i, n))
+            .unwrap_or_default();
+
+        verification.inclusion_valid = Hash::try_from(seal.root.as_slice()).is_ok_and(|root| {
+            tree::verify_inclusion::<Sha384>(leaf, idx, seal.tree_size, &path, &root)
+        });
+        verification.inclusion_path = path.iter().map(hex::encode).collect();
+        verification.seal = Some(check);
+
+        Ok(())
+    }
+
+    /// Re-checks every record and every seal against the current database.
+    ///
+    /// Emits [`Event::TamperDetected`] when the report has problems.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] when the database fails.
+    ///
+    /// # Panics
+    ///
+    /// Panics only when the log holds more than `u64::MAX` records, which cannot happen.
+    pub async fn audit(&self) -> Result<AuditReport> {
+        let fresh = self.fresh_leaves(None).await?;
+        let seals = store::seals(&self.inner.pool).await?;
+        let proofs = store::proofs(&self.inner.pool, false).await?;
+
+        let mut problems = self.compare_with_memory(&fresh).await;
+
+        for seal in &seals {
+            problems.extend(describe_problems(&self.check_seal(seal, &fresh, &proofs)));
+        }
+
+        let report = AuditReport {
+            records: u64::try_from(fresh.len()).expect("usize fits in u64"),
+            seals: seals.len(),
+            problems,
+        };
+
+        if !report.problems.is_empty() {
+            tracing::warn!(problems = ?report.problems, "audit found problems");
+            self.emit(Event::TamperDetected {
+                idx: None,
+                problems: report.problems.clone(),
+            });
+        }
+
+        Ok(report)
+    }
+
+    /// Lists records whose current hash differs from the in-memory leaf.
+    async fn compare_with_memory(&self, fresh: &[Hash]) -> Vec<String> {
+        let leaves = self.inner.leaves.lock().await;
+        let mut problems: Vec<String> = fresh
+            .iter()
+            .zip(leaves.iter())
+            .enumerate()
+            .filter(|(_, (now, then))| now != then)
+            .map(|(i, _)| format!("record {i} changed after it was loaded"))
+            .collect();
+
+        if fresh.len() != leaves.len() {
+            problems.push(format!(
+                "database has {} records, the log holds {}",
+                fresh.len(),
+                leaves.len()
+            ));
+        }
+
+        problems
+    }
+
+    /// Re-hashes the stored records with `idx < limit` (all when `None`).
+    ///
+    /// A record at the wrong position, for example after a deletion, gets a
+    /// leaf that does not match, because the index is part of the leaf data.
+    async fn fresh_leaves(&self, limit: Option<u64>) -> Result<Vec<Hash>> {
+        Ok(store::records(&self.inner.pool, limit)
+            .await?
+            .iter()
+            .enumerate()
+            .map(|(position, row)| {
+                let mut leaf = leaf_of(row);
+
+                if usize::try_from(row.idx).ok() != Some(position) {
+                    leaf[0] ^= 0xff;
+                }
+
+                leaf
+            })
+            .collect())
+    }
+
+    /// Checks one seal against freshly hashed leaves.
+    fn check_seal(&self, seal: &SealRow, fresh: &[Hash], proofs: &[ProofRow]) -> SealCheck {
+        let root = Hash::try_from(seal.root.as_slice()).ok();
+        let size = usize::try_from(seal.tree_size).ok();
+
+        let signature_valid = root.is_some_and(|root| {
+            sth::verify(
+                &self.inner.keys,
+                seal.tree_size,
+                &root,
+                &seal.created_at,
+                &seal.sth_sig,
+            )
+        });
+        let root_matches = root.is_some_and(|root| {
+            size.and_then(|n| fresh.get(..n))
+                .is_some_and(|leaves| tree::root::<Sha384>(leaves) == root)
+        });
+        let bindings = proofs
+            .iter()
+            .filter(|p| p.seal_id == seal.id)
+            .map(|p| self.check_binding(root.as_ref(), p))
+            .collect();
+
+        SealCheck {
+            seal: SealInfo::from_rows(seal, proofs),
+            signature_valid,
+            root_matches,
+            bindings,
+        }
+    }
+
+    /// Checks that one external proof commits to the signed root.
+    fn check_binding(&self, root: Option<&Hash>, proof: &ProofRow) -> BindingCheck {
+        let result = match (proof.status, root, self.sealer(&proof.backend)) {
+            (Status::Failed, _, _) => Ok(()),
+            (_, None, _) => Err("stored root has the wrong length".to_owned()),
+            (_, _, None) => Err(format!("no sealer for backend {}", proof.backend)),
+            (_, Some(root), Some(sealer)) => sealer
+                .check_binding(root, &proof.proof)
+                .map_err(|e| e.to_string()),
+        };
+
+        BindingCheck {
+            backend: proof.backend.clone(),
+            status: proof.status,
+            bound: result.is_ok(),
+            error: result.err(),
+        }
+    }
+}
+
+/// Turns a failed seal check into problem descriptions.
+fn describe_problems(check: &SealCheck) -> Vec<String> {
+    let id = check.seal.id;
+    let mut problems = Vec::new();
+
+    if !check.signature_valid {
+        problems.push(format!("seal {id}: ML-DSA signature is invalid"));
+    }
+
+    if !check.root_matches {
+        problems.push(format!(
+            "seal {id}: records no longer produce the sealed root"
+        ));
+    }
+
+    for binding in check.bindings.iter().filter(|b| !b.bound) {
+        problems.push(format!(
+            "seal {id}: {} proof does not match: {}",
+            binding.backend,
+            binding.error.as_deref().unwrap_or("unknown error")
+        ));
+    }
+
+    problems
+}

@@ -1,0 +1,541 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>merkle-seal · live audit log</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='4' fill='%231b232c'/%3E%3Cpath d='M16 7v6M9 13h14M9 13v6M23 13v6' stroke='%23e8ebee' stroke-width='2' fill='none'/%3E%3Crect x='6' y='19' width='6' height='6' fill='%23e8ebee'/%3E%3Crect x='20' y='19' width='6' height='6' fill='%23e8a000'/%3E%3C/svg%3E">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Mono:wght@400;500&family=IBM+Plex+Sans+Condensed:wght@500;600&family=IBM+Plex+Sans:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+  :root {
+    --sheet: #e8ebee;
+    --panel: #f5f7f9;
+    --ink: #1b232c;
+    --dim: #5b6876;
+    --rule: #c9d0d7;
+    --signal: #1f5eff;
+    --signal-soft: #a9c0ff;
+    --amber: #e8a000;
+    --fault: #d92d20;
+    --go: #1f9d55;
+    --cond: "IBM Plex Sans Condensed", "Arial Narrow", sans-serif;
+    --sans: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+    --mono: "IBM Plex Mono", ui-monospace, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; }
+  body { background: var(--sheet); color: var(--ink); font: 14px/1.5 var(--sans); -webkit-font-smoothing: antialiased; }
+  a { color: var(--signal); text-underline-offset: 3px; }
+  :focus-visible { outline: 2px solid var(--signal); outline-offset: 2px; }
+  .mono { font-family: var(--mono); font-size: 12px; }
+  .dim { color: var(--dim); }
+
+  .page { display: grid; grid-template-columns: minmax(0, 1fr) 372px; gap: 24px; padding: 24px 28px 36px; max-width: 1680px; margin: 0 auto; }
+
+  /* Header */
+  .top { grid-column: 1 / -1; display: flex; align-items: center; gap: 28px; flex-wrap: wrap; padding-bottom: 18px; border-bottom: 2px solid var(--ink); }
+  .top h1 { font: 600 28px/1 var(--cond); margin: 0; letter-spacing: -0.01em; display: flex; align-items: center; gap: 12px; }
+  .top h1 svg { flex: none; }
+  .top p { margin: 0; color: var(--dim); max-width: 62ch; }
+  .live { margin-left: auto; display: inline-flex; align-items: center; gap: 8px; font: 500 13px var(--mono); }
+  .live i { width: 8px; height: 8px; border-radius: 50%; background: var(--go); box-shadow: 0 0 0 3px rgba(31, 157, 85, 0.18); }
+  .live.off i { background: var(--fault); box-shadow: 0 0 0 3px rgba(217, 45, 32, 0.18); }
+
+  /* Drawing sheet */
+  .sheet { background: var(--panel); border: 1px solid var(--ink); }
+  .sheet-bar { display: flex; align-items: center; gap: 14px; padding: 8px 12px; border-bottom: 1px solid var(--ink); flex-wrap: wrap; }
+  .sheet-bar h2 { font: 600 15px var(--cond); margin: 0; }
+  .sheet-bar .spacer { flex: 1; }
+  .sheet-bar label { font-size: 13px; color: var(--dim); display: inline-flex; align-items: center; gap: 8px; }
+  input[type=number] { width: 84px; padding: 4px 8px; border: 1px solid var(--rule); background: #fff; font: 13px var(--mono); color: var(--ink); border-radius: 2px; }
+  button { font: 500 13px var(--sans); padding: 5px 12px; border-radius: 2px; border: 1px solid var(--ink); background: #fff; color: var(--ink); cursor: pointer; }
+  button:hover { background: var(--ink); color: #fff; }
+  .canvas {
+    overflow: auto;
+    min-height: 240px;
+    background-color: #fbfcfd;
+    background-image:
+      linear-gradient(rgba(27, 35, 44, 0.055) 1px, transparent 1px),
+      linear-gradient(90deg, rgba(27, 35, 44, 0.055) 1px, transparent 1px);
+    background-size: 16px 16px;
+    scrollbar-color: var(--rule) transparent;
+  }
+
+  /* Title block */
+  .titleblock { display: grid; grid-template-columns: 2.2fr repeat(4, 1fr); border-top: 1px solid var(--ink); }
+  .titleblock div { padding: 8px 12px; border-left: 1px solid var(--ink); min-width: 0; }
+  .titleblock div:first-child { border-left: 0; }
+  .titleblock dt { font-size: 11px; color: var(--dim); }
+  .titleblock dd { margin: 2px 0 0; font: 500 15px/1.3 var(--mono); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .titleblock .note { font: 13px/1.4 var(--sans); white-space: normal; }
+
+  .key { display: flex; flex-wrap: wrap; gap: 6px 20px; padding: 10px 2px 0; font-size: 12px; color: var(--dim); }
+  .key span { display: inline-flex; align-items: center; gap: 6px; }
+
+  /* Tree */
+  svg#tree { display: block; }
+  .trace { fill: none; stroke: #8996a3; stroke-width: 1; }
+  .trace.on { stroke: var(--signal); stroke-width: 2.2; }
+  .node { fill: var(--panel); stroke: #8996a3; stroke-width: 1; }
+  .node.on { fill: var(--signal); stroke: var(--signal); }
+  .node.sib { fill: var(--signal-soft); stroke: var(--signal); }
+  .cell { cursor: pointer; }
+  .cell rect { fill: #fff; stroke: var(--ink); stroke-width: 1; }
+  .cell.sealed rect { fill: var(--ink); }
+  .cell.sib rect { fill: var(--signal-soft); stroke: var(--signal); }
+  .cell.bad rect { fill: var(--fault); stroke: var(--fault); }
+  .cell.sel rect { fill: var(--signal); stroke: var(--signal); }
+  .cell:hover rect { stroke: var(--signal); stroke-width: 2; }
+  .cell.new rect { animation: flash 1.2s ease-out both; }
+  @keyframes flash { from { fill: var(--signal); stroke: var(--signal); } }
+  .ruler { stroke: var(--ink); stroke-width: 1; }
+  .tick { stroke: var(--ink); stroke-width: 1; }
+  .ticklabel { font: 10px var(--mono); fill: var(--dim); text-anchor: middle; }
+  .sealline { stroke: var(--amber); stroke-width: 1.2; stroke-dasharray: 4 3; }
+  .sealtag rect { fill: var(--amber); }
+  .sealtag text { font: 600 10px var(--mono); fill: var(--ink); text-anchor: middle; dominant-baseline: central; }
+
+  .lower { display: grid; grid-template-columns: 1.4fr 1fr; gap: 24px; margin-top: 24px; align-items: start; }
+  @media (max-width: 760px) { .lower { grid-template-columns: 1fr; } }
+
+  /* Side panels */
+  aside { display: flex; flex-direction: column; gap: 24px; min-width: 0; }
+  .panel { background: var(--panel); border: 1px solid var(--ink); }
+  .panel > h2 { font: 600 15px var(--cond); margin: 0; padding: 8px 12px; border-bottom: 1px solid var(--ink); display: flex; justify-content: space-between; align-items: baseline; }
+  .panel > h2 small { font: 12px var(--mono); color: var(--dim); }
+  .panel-body { padding: 12px; }
+  .empty { color: var(--dim); margin: 0; }
+
+  .head { display: flex; justify-content: space-between; align-items: center; gap: 10px; }
+  .head h3 { margin: 0; font: 600 18px var(--cond); }
+  .verdict { font: 600 12px var(--mono); padding: 2px 8px; border-radius: 2px; color: #fff; background: var(--go); }
+  .verdict.bad { background: var(--fault); }
+  .verdict.warn { background: var(--amber); color: var(--ink); }
+  .reading { display: grid; grid-template-columns: repeat(3, 1fr); margin: 12px 0; border: 1px solid var(--rule); }
+  .reading div { padding: 6px 8px; border-left: 1px solid var(--rule); }
+  .reading div:first-child { border-left: 0; }
+  .reading span { display: block; font-size: 11px; color: var(--dim); }
+  .reading b { font: 500 18px var(--mono); }
+  .where { font-size: 13px; color: var(--dim); margin-top: -4px; }
+  .checks { list-style: none; margin: 0; padding: 0; }
+  .checks li { display: grid; grid-template-columns: 12px 1fr auto; gap: 10px; align-items: center; padding: 5px 0; border-top: 1px solid var(--rule); font-size: 13px; }
+  .lamp { width: 10px; height: 10px; border-radius: 50%; background: var(--go); }
+  .lamp.bad { background: var(--fault); }
+  .lamp.warn { background: var(--amber); }
+  .lamp.off { background: var(--rule); }
+  .checks .note { font: 12px var(--mono); color: var(--dim); }
+  .checks li.bad > span:nth-child(2) { color: var(--fault); }
+  .group { font-size: 12px; color: var(--dim); margin: 12px 0 4px; }
+  .group.bad { color: var(--fault); }
+  details { margin-top: 10px; font-size: 13px; }
+  summary { cursor: pointer; color: var(--dim); }
+  pre { margin: 6px 0 0; padding: 8px; background: #fff; border: 1px solid var(--rule); white-space: pre-wrap; word-break: break-all; max-height: 220px; overflow: auto; font: 12px/1.5 var(--mono); }
+  .tamper { margin-top: 14px; width: 100%; border-color: var(--fault); color: var(--fault); }
+  .tamper:hover { background: var(--fault); color: #fff; }
+  .hint { font-size: 12px; color: var(--dim); margin: 6px 0 0; }
+
+  .seal { display: grid; grid-template-columns: 1fr auto; gap: 2px 12px; padding: 10px 12px; border-top: 1px solid var(--rule); }
+  .seal:first-child { border-top: 0; }
+  .seal h3 { margin: 0; font: 600 15px var(--cond); }
+  .seal .t { font: 12px var(--mono); color: var(--dim); text-align: right; }
+  .lamps { grid-column: 1 / -1; display: flex; gap: 14px; margin: 4px 0; font: 12px var(--mono); }
+  .lamps span { display: inline-flex; align-items: center; gap: 6px; }
+  .seal .detail { grid-column: 1 / -1; font-size: 12px; color: var(--dim); }
+  .seal .files { grid-column: 1 / -1; display: flex; gap: 12px; flex-wrap: wrap; font: 12px var(--mono); }
+  .more { padding: 8px 12px; border-top: 1px solid var(--rule); font-size: 12px; color: var(--dim); margin: 0; }
+
+  .crypto { list-style: none; margin: 0; padding: 0; }
+  .crypto li { display: grid; grid-template-columns: 1fr auto; gap: 8px; padding: 6px 12px; border-top: 1px solid var(--rule); font-size: 13px; }
+  .crypto li:first-child { border-top: 0; }
+  .crypto b { font: 500 12px var(--mono); }
+
+  .log { list-style: none; margin: 0; padding: 0; font: 12px/1.5 var(--mono); max-height: 320px; overflow: auto; }
+  .log li { display: grid; grid-template-columns: 64px 1fr; gap: 8px; padding: 4px 12px; border-top: 1px solid var(--rule); }
+  .log li:first-child { border-top: 0; }
+  .log time { color: var(--dim); }
+  .log:empty::after { content: "Waiting for the next reading or seal."; display: block; padding: 8px 12px; color: var(--dim); font-family: var(--sans); }
+  .log .seal-ev { color: #8a5f00; }
+  .log .bad { color: var(--fault); }
+
+  /* GitHub corner, after github-corners by Tim Holman (MIT). */
+  .github-corner { position: fixed; top: 0; right: 0; z-index: 10; }
+  .github-corner svg { display: block; fill: var(--ink); color: var(--sheet); }
+  .github-corner:hover svg { fill: var(--signal); }
+  .github-corner:hover .octo-arm { animation: octocat-wave 560ms ease-in-out; }
+  @keyframes octocat-wave { 0%, 100% { transform: rotate(0); } 20%, 60% { transform: rotate(-25deg); } 40%, 80% { transform: rotate(10deg); } }
+  .top { padding-right: 72px; }
+
+  @media (max-width: 1080px) {
+    .page { grid-template-columns: 1fr; padding: 16px; }
+    .titleblock { grid-template-columns: 1fr 1fr; }
+    .titleblock div:nth-child(odd) { border-left: 0; }
+    .titleblock div { border-top: 1px solid var(--rule); }
+  }
+  @media (prefers-reduced-motion: reduce) { .cell.new rect, .github-corner:hover .octo-arm { animation: none; } }
+</style>
+</head>
+<body>
+<a href="https://github.com/sunsided/merkle-seal" class="github-corner" aria-label="View the source on GitHub" title="View the source on GitHub"><svg width="80" height="80" viewBox="0 0 250 250" aria-hidden="true"><path d="M0,0 L115,115 L130,115 L142,142 L250,250 L250,0 Z"/><path d="M128.3,109.0 C113.8,99.7 119.0,89.6 119.0,89.6 C122.0,82.7 120.5,78.6 120.5,78.6 C119.2,72.0 123.4,76.3 123.4,76.3 C127.3,80.9 125.5,87.3 125.5,87.3 C122.9,97.6 130.6,101.9 134.4,103.2" fill="currentColor" style="transform-origin: 130px 106px;" class="octo-arm"/><path d="M115.0,115.0 C114.9,115.1 118.7,116.5 119.8,115.4 L133.7,101.6 C136.9,99.2 139.9,98.4 142.2,98.6 C133.8,88.0 127.5,74.4 143.8,58.0 C148.5,53.4 154.0,51.2 159.7,51.0 C160.3,49.4 163.2,43.6 171.4,40.1 C171.4,40.1 176.1,42.5 178.8,56.2 C183.1,58.6 187.2,61.8 190.9,65.4 C194.5,69.0 197.7,73.2 200.1,77.6 C213.8,80.2 216.3,84.9 216.3,84.9 C212.7,93.1 206.9,96.0 205.4,96.6 C205.1,102.4 203.0,107.8 198.3,112.5 C181.9,128.9 168.3,122.5 157.7,114.1 C157.9,116.9 156.7,120.9 152.7,124.9 L141.0,136.5 C139.8,137.7 141.6,141.9 141.8,141.8 Z" fill="currentColor"/></svg></a>
+<div class="page">
+  <header class="top">
+    <h1>
+      <svg width="28" height="28" viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="4" fill="#1b232c"/><path d="M16 7v6M9 13h14M9 13v6M23 13v6" stroke="#e8ebee" stroke-width="2" fill="none"/><rect x="6" y="19" width="6" height="6" fill="#e8ebee"/><rect x="20" y="19" width="6" height="6" fill="#e8a000"/></svg>
+      merkle-seal
+    </h1>
+    <p>Live weather from five cities becomes an append-only audit log. Each reading is encrypted, hashed into a Merkle tree, and its root sealed with ML-DSA, an RFC 3161 timestamp and Bitcoin.</p>
+    <span class="live" id="live-state"><i></i>live</span>
+  </header>
+
+  <main style="min-width:0">
+    <div class="sheet">
+      <div class="sheet-bar">
+        <h2 id="view-title">Merkle tree, live</h2>
+        <span class="spacer"></span>
+        <label>Inspect record <input id="goto" type="number" min="0" inputmode="numeric" placeholder="index"></label>
+        <button id="live" hidden>Back to live tree</button>
+      </div>
+      <div class="canvas" id="treewrap">
+        <svg id="tree" role="img" aria-label="Merkle tree of all records"></svg>
+      </div>
+      <dl class="titleblock">
+        <div><dt>Status</dt><dd class="note" id="tb-note">Waiting for the first reading.</dd></div>
+        <div><dt>Tree size</dt><dd id="tb-size">0</dd></div>
+        <div><dt>Root, SHA-384</dt><dd id="tb-root" title="">–</dd></div>
+        <div><dt>Last seal</dt><dd id="tb-seal">–</dd></div>
+        <div><dt>Startup audit</dt><dd id="tb-audit">–</dd></div>
+      </dl>
+    </div>
+    <div class="key" aria-hidden="true">
+      <span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="#fff" stroke="#1b232c"/></svg>Unsealed record</span>
+      <span><svg width="10" height="10"><rect width="10" height="10" fill="#1b232c"/></svg>Sealed record</span>
+      <span><svg width="10" height="10"><rect width="10" height="10" fill="#1f5eff"/></svg>Selected, path to root</span>
+      <span><svg width="10" height="10"><rect x=".5" y=".5" width="9" height="9" fill="#a9c0ff" stroke="#1f5eff"/></svg>Hash in the inclusion proof</span>
+      <span><svg width="10" height="10"><rect width="10" height="10" fill="#d92d20"/></svg>Changed in the database</span>
+      <span><svg width="18" height="10"><line x1="0" y1="5" x2="18" y2="5" stroke="#e8a000" stroke-width="1.4" stroke-dasharray="4 3"/></svg>Seal boundary</span>
+    </div>
+    <div class="lower">
+      <section class="panel" aria-labelledby="h-log">
+      <h2 id="h-log">Event log</h2>
+      <ul class="log" id="events"></ul>
+    </section>
+      <section class="panel" aria-labelledby="h-crypto">
+      <h2 id="h-crypto">Cryptography</h2>
+      <ul class="crypto">
+        <li><span>Tree hash</span><b>SHA-384</b></li>
+        <li><span>Seal signature</span><b>ML-DSA-65</b></li>
+        <li><span>Records at rest</span><b>ML-KEM-768 + X25519, AES-256-GCM</b></li>
+        <li><span>Outbound TLS</span><b>X25519MLKEM768 first</b></li>
+        <li><span>Time anchors</span><b>RFC 3161, Bitcoin</b></li>
+      </ul>
+    </section>
+    </div>
+  </main>
+
+  <aside>
+    <section class="panel" aria-labelledby="h-insp">
+      <h2 id="h-insp">Inspector</h2>
+      <div class="panel-body" id="detail"><p class="empty">Select a record cell to decrypt it and verify it against its seal.</p></div>
+    </section>
+    <section class="panel" aria-labelledby="h-seals">
+      <h2 id="h-seals">Seals <small id="seal-count"></small></h2>
+      <div id="seals"><p class="more">The first seal follows after 16 records or one minute.</p></div>
+    </section>
+  </aside>
+</div>
+
+<script>
+"use strict";
+const CELL = 14, LEVEL_H = 26, PAD_X = 24, TOP = 36, RULER_H = 34;
+const state = { leaves: [], seals: [], view: null, selected: null, bad: new Set(), follow: true, fresh: new Set(), root: null };
+const $ = (id) => document.getElementById(id);
+const short = (h) => (h ? h.slice(0, 16) + "…" : "–");
+const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" })[c]);
+const clock = (iso) => (iso ? new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false }) : "");
+
+// RFC 6962 split: the largest power of two below n.
+const split = (n) => 1 << (31 - Math.clz32(n - 1));
+const height = (n) => (n <= 1 ? 0 : 32 - Math.clz32(n - 1));
+
+// Lays out the tree with the root on top and the records in one row at the bottom.
+function layout(n) {
+  const nodes = [], edges = [], depth = height(n);
+  const leafY = TOP + depth * LEVEL_H;
+  function build(lo, hi) {
+    if (hi - lo === 1) {
+      const node = { lo, hi, x: PAD_X + lo * CELL + CELL / 2, y: leafY, leaf: true };
+      nodes.push(node);
+      return node;
+    }
+    const k = split(hi - lo), l = build(lo, lo + k), r = build(lo + k, hi);
+    const node = { lo, hi, x: (l.x + r.x) / 2, y: leafY - height(hi - lo) * LEVEL_H, leaf: false };
+    edges.push([node, l], [node, r]);
+    nodes.push(node);
+    return node;
+  }
+  if (n > 0) build(0, n);
+  return { nodes, edges, leafY, width: PAD_X * 2 + n * CELL, height: leafY + RULER_H + 10 };
+}
+
+// Ancestors and proof siblings of record idx in the tree of size n, as "lo-hi" keys.
+function proofRanges(idx, n) {
+  const anc = new Set(), sib = new Set();
+  let lo = 0, hi = n;
+  while (hi - lo > 1) {
+    anc.add(lo + "-" + hi);
+    const k = split(hi - lo);
+    if (idx < lo + k) { sib.add(lo + k + "-" + hi); hi = lo + k; }
+    else { sib.add(lo + "-" + (lo + k)); lo += k; }
+  }
+  return { anc, sib };
+}
+
+// Orthogonal trace: down from the parent, across, then down into the child.
+const trace = (a, b) => `M${a.x} ${a.y}V${a.y + LEVEL_H / 2}H${b.x}V${b.y}`;
+
+function renderTree() {
+  const n = state.view ?? state.leaves.length;
+  const sealedSize = state.seals.at(-1)?.tree_size ?? 0;
+  const { nodes, edges, leafY, width, height: h } = layout(n);
+  const sel = state.selected;
+  const path = sel && sel.size ? proofRanges(sel.idx, sel.size) : null;
+  const key = (nd) => nd.lo + "-" + nd.hi;
+  const out = [];
+
+  for (const s of state.seals) {
+    if (s.tree_size > n) continue;
+    const x = PAD_X + s.tree_size * CELL;
+    out.push(`<line class="sealline" x1="${x}" y1="14" x2="${x}" y2="${leafY + 12}"/>`);
+    out.push(`<g class="sealtag"><rect x="${x - 13}" y="4" width="26" height="14" rx="2"/><text x="${x}" y="11">S${s.id}</text><title>Seal ${s.id}: records 0 to ${s.tree_size - 1}</title></g>`);
+  }
+
+  const offPath = [], onPath = [];
+  for (const [a, b] of edges) {
+    const on = path && path.anc.has(key(a)) && (path.anc.has(key(b)) || (b.leaf && b.lo === sel.idx));
+    (on ? onPath : offPath).push(`<path class="trace${on ? " on" : ""}" d="${trace(a, b)}"/>`);
+  }
+  out.push(...offPath, ...onPath);
+
+  for (const nd of nodes) {
+    const k = key(nd);
+    if (!nd.leaf) {
+      const cls = path && path.anc.has(k) ? " on" : path && path.sib.has(k) ? " sib" : "";
+      out.push(`<rect class="node${cls}" x="${nd.x - 3}" y="${nd.y - 3}" width="6" height="6"><title>Node over records ${nd.lo} to ${nd.hi - 1}</title></rect>`);
+      continue;
+    }
+    let cls = "cell";
+    if (nd.lo < sealedSize) cls += " sealed";
+    if (path && path.sib.has(k)) cls += " sib";
+    if (state.bad.has(nd.lo)) cls += " bad";
+    if (sel && sel.idx === nd.lo) cls += " sel";
+    if (state.fresh.has(nd.lo)) cls += " new";
+    out.push(`<g class="${cls}" data-idx="${nd.lo}"><rect x="${nd.x - 5}" y="${nd.y - 5}" width="10" height="10"/><title>Record ${nd.lo}</title></g>`);
+  }
+
+  // Index ruler under the records.
+  const ry = leafY + 14;
+  const step = n > 512 ? 32 : n > 128 ? 16 : 8;
+  out.push(`<line class="ruler" x1="${PAD_X}" y1="${ry}" x2="${PAD_X + n * CELL}" y2="${ry}"/>`);
+  for (let i = 0; i <= n; i += step) {
+    const x = PAD_X + i * CELL;
+    out.push(`<line class="tick" x1="${x}" y1="${ry}" x2="${x}" y2="${ry + 5}"/><text class="ticklabel" x="${x}" y="${ry + 16}">${i}</text>`);
+  }
+
+  const svg = $("tree");
+  svg.setAttribute("width", Math.max(width, 480));
+  svg.setAttribute("height", Math.max(h, 200));
+  svg.innerHTML = out.join("");
+  state.fresh.clear();
+  $("live").hidden = state.view == null;
+  if (state.follow && state.view == null) $("treewrap").scrollLeft = 1e9;
+}
+
+function renderTitleBlock() {
+  const n = state.leaves.length;
+  const last = state.seals.at(-1);
+  $("tb-size").textContent = state.view != null ? `${state.view} of ${n}` : n;
+  $("tb-root").textContent = short(state.root);
+  $("tb-root").title = state.root || "";
+  $("tb-seal").textContent = last ? `S${last.id}, ${clock(last.created_at)}` : "none yet";
+  const seal = state.view != null ? state.seals.find((s) => s.tree_size === state.view) : null;
+  if (seal) {
+    $("view-title").textContent = `Merkle tree as sealed by S${seal.id}`;
+    $("tb-note").textContent = `Record ${state.selected.idx}: blue path to the signed root, light blue cells and nodes are the inclusion proof.`;
+  } else {
+    $("view-title").textContent = "Merkle tree, live";
+    const unsealed = n - (last?.tree_size ?? 0);
+    $("tb-note").textContent = !n ? "Waiting for the first reading." : unsealed ? `${unsealed} record${unsealed === 1 ? "" : "s"} wait for the next seal.` : "All records are sealed.";
+  }
+}
+
+function render() { renderTree(); renderTitleBlock(); }
+
+const lampClass = (p) => (!p ? "off" : p.status === "complete" ? "" : p.status === "pending" ? "warn" : "bad");
+
+function renderSeals() {
+  if (!state.seals.length) return;
+  $("seal-count").textContent = `${state.seals.length} total`;
+  const shown = state.seals.slice().reverse().slice(0, 4);
+  $("seals").innerHTML = shown.map((s) => {
+    const tsa = s.proofs.find((p) => p.backend === "tsa");
+    const ots = s.proofs.find((p) => p.backend === "ots");
+    const files = ["root.bin", "sth.sig"].concat(s.proofs.filter((p) => p.status !== "failed").map((p) => (p.backend === "tsa" ? "root.tsr" : "root.bin.ots")));
+    const detail = [
+      tsa && tsa.status === "complete" ? `TSA time ${clock(tsa.attested_time)}` : tsa ? "TSA unreachable" : "",
+      ots ? (ots.status === "complete" ? esc(ots.detail) : ots.status === "pending" ? "Bitcoin: waiting for a block" : "Bitcoin calendars unreachable") : "",
+    ].filter(Boolean).join(". ");
+    return `<article class="seal">
+      <h3>S${s.id}, records 0 to ${s.tree_size - 1}</h3><span class="t">${esc(clock(s.created_at))}</span>
+      <div class="lamps">
+        <span title="ML-DSA-65 signature"><i class="lamp"></i>Signature</span>
+        <span title="${esc(tsa?.detail || "")}"><i class="lamp ${lampClass(tsa)}"></i>TSA</span>
+        <span title="${esc(ots?.detail || "")}"><i class="lamp ${lampClass(ots)}"></i>Bitcoin</span>
+      </div>
+      <div class="detail">${detail}</div>
+      <div class="files">${files.map((f) => `<a href="/api/download/seal/${s.id}/${f}" download>${f}</a>`).join("")}</div>
+    </article>`;
+  }).join("") + (state.seals.length > 4 ? `<p class="more">${state.seals.length - 4} earlier seals are marked on the tree.</p>` : "");
+}
+
+function logEvent(html, cls = "") {
+  const li = document.createElement("li");
+  li.innerHTML = `<time>${clock(new Date().toISOString())}</time><span class="${cls}">${html}</span>`;
+  $("events").prepend(li);
+  while ($("events").children.length > 100) $("events").lastChild.remove();
+}
+
+// "intact", "tampered" (this record changed) or "broken" (this record is fine, its seal is not).
+function verdict(v) {
+  if (!v.leaf_matches || !v.decrypts) return "tampered";
+  const s = v.seal;
+  const sealOk = !s || (s.signature_valid && s.root_matches && s.bindings.every((b) => b.bound) && v.inclusion_valid);
+  return sealOk ? "intact" : "broken";
+}
+const VERDICT = { intact: ["Intact", ""], tampered: ["Tampered", "bad"], broken: ["Seal broken", "warn"] };
+
+const check = (ok, label, note = "", warn = false) =>
+  `<li class="${ok ? "" : "bad"}"><i class="lamp ${ok ? (warn ? "warn" : "") : "bad"}"></i><span>${label}</span><span class="note">${note}</span></li>`;
+
+function readingHtml(payload) {
+  const c = payload && payload.current;
+  if (!c) return "";
+  return `<div class="reading">
+      <div><span>Temperature</span><b>${esc(c.temperature_2m)} °C</b></div>
+      <div><span>Wind</span><b>${esc(c.wind_speed_10m)} km/h</b></div>
+      <div><span>Humidity</span><b>${esc(c.relative_humidity_2m)} %</b></div>
+    </div>
+    <div class="where">${esc(payload.city)} at ${esc(payload.lat)}, ${esc(payload.lon)}, observed ${esc(c.time)} UTC</div>`;
+}
+
+async function select(idx) {
+  if (!Number.isInteger(idx) || idx < 0 || idx >= state.leaves.length) return;
+  const [v, rec] = await Promise.all([
+    fetch(`/api/verify/${idx}`).then((r) => r.json()),
+    fetch(`/api/record/${idx}`).then((r) => r.json()),
+  ]);
+  const result = verdict(v);
+  if (result === "tampered") state.bad.add(idx); else state.bad.delete(idx);
+  state.selected = { idx, size: v.seal ? v.seal.seal.tree_size : null };
+  state.view = v.seal ? v.seal.seal.tree_size : null;
+  state.follow = false;
+  render();
+  const cell = document.querySelector(`[data-idx="${idx}"]`);
+  if (cell) cell.scrollIntoView({ block: "nearest", inline: "center" });
+
+  const [label, cls] = VERDICT[result];
+  let html = `<div class="head"><h3>Record ${idx}</h3><span class="verdict ${cls}">${label}</span></div>`;
+  html += rec.payload ? readingHtml(rec.payload) : `<p class="group bad">The stored ciphertext no longer authenticates, so the reading cannot be decrypted.</p>`;
+  html += `<p class="group">Record</p><ul class="checks">
+      ${check(v.leaf_matches, "Stored row matches its leaf hash")}
+      ${check(v.decrypts, "Payload decrypts", "ML-KEM + X25519")}
+    </ul>`;
+  if (v.seal) {
+    const s = v.seal;
+    html += `<p class="group${result === "broken" ? " bad" : ""}">Seal S${s.seal.id}, records 0 to ${s.seal.tree_size - 1}${result === "broken" ? ". This record is unchanged, but another record under this seal was altered." : ""}</p><ul class="checks">
+      ${check(s.signature_valid, "Tree head signature", "ML-DSA-65")}
+      ${check(s.root_matches, "Records reproduce the signed root")}
+      ${s.bindings.map((b) => check(b.bound, b.backend === "tsa" ? "TSA token commits to root" : "Bitcoin proof commits to root", b.status, b.status === "pending")).join("")}
+      ${check(v.inclusion_valid, "Inclusion proof", `${v.inclusion_path.length} hashes`)}
+    </ul>`;
+  } else {
+    html += `<p class="group">Not sealed yet. The next seal will cover this record.</p>`;
+  }
+  if (rec.payload) html += `<details><summary>Decrypted payload</summary><pre>${esc(JSON.stringify(rec.payload, null, 2))}</pre></details>`;
+  if (v.inclusion_path.length) html += `<details><summary>Inclusion proof hashes</summary><pre>${v.inclusion_path.map(esc).join("\n")}</pre></details>`;
+  html += `<button class="tamper" id="tamper">Flip a byte in the database</button><p class="hint">Changes this record's stored ciphertext directly in SQLite to demonstrate detection.</p>`;
+  $("detail").innerHTML = html;
+  $("tamper").onclick = async () => {
+    await fetch(`/api/tamper/${idx}`, { method: "POST" });
+    select(idx);
+  };
+}
+
+async function loadState() {
+  const { snapshot, startup_audit } = await fetch("/api/state").then((r) => r.json());
+  state.leaves = snapshot.leaves;
+  state.seals = snapshot.seals;
+  state.root = snapshot.root;
+  const problems = startup_audit.problems;
+  const audit = $("tb-audit");
+  audit.textContent = problems.length ? `${problems.length} problem${problems.length > 1 ? "s" : ""}` : "clean";
+  audit.style.color = problems.length ? "var(--fault)" : "var(--go)";
+  audit.title = problems.join("\n");
+  renderSeals();
+  render();
+}
+
+function upsertSeal(seal) {
+  const i = state.seals.findIndex((s) => s.id === seal.id);
+  if (i >= 0) state.seals[i] = seal; else state.seals.push(seal);
+}
+
+async function logReading(ev) {
+  try {
+    const rec = await fetch(`/api/record/${ev.idx}`).then((r) => r.json());
+    const c = rec.payload?.current;
+    logEvent(c ? `#${ev.idx} ${esc(rec.payload.city)} ${esc(c.temperature_2m)} °C` : `#${ev.idx} appended`);
+  } catch {
+    logEvent(`#${ev.idx} appended`);
+  }
+}
+
+function connect() {
+  const es = new EventSource("/events");
+  es.onopen = () => $("live-state").classList.remove("off");
+  es.onmessage = (msg) => {
+    const ev = JSON.parse(msg.data);
+    if (ev.type === "appended") {
+      state.leaves.push(ev.leaf_hash);
+      state.fresh.add(ev.idx);
+      logReading(ev);
+      if (state.view == null) render(); else renderTitleBlock();
+    } else if (ev.type === "sealed" || ev.type === "seal_updated") {
+      upsertSeal(ev);
+      state.root = ev.root;
+      logEvent(ev.type === "sealed" ? `S${ev.id} sealed records 0 to ${ev.tree_size - 1}` : `S${ev.id} confirmed on Bitcoin`, "seal-ev");
+      renderSeals();
+      render();
+    } else if (ev.type === "tamper_detected") {
+      logEvent(`fault: ${esc(ev.problems.join("; "))}`, "bad");
+    }
+  };
+  es.onerror = () => { $("live-state").classList.add("off"); logEvent("event stream lost, reconnecting", "bad"); };
+}
+
+$("tree").addEventListener("click", (e) => {
+  const g = e.target.closest("[data-idx]");
+  if (g) select(Number(g.dataset.idx));
+});
+$("goto").addEventListener("change", (e) => select(Number(e.target.value)));
+$("live").onclick = () => { state.view = null; state.selected = null; state.follow = true; render(); };
+$("treewrap").addEventListener("scroll", (e) => {
+  if (state.view != null) return;
+  const w = e.target;
+  state.follow = w.scrollLeft + w.clientWidth >= w.scrollWidth - 24;
+});
+
+loadState().then(connect);
+</script>
+</body>
+</html>

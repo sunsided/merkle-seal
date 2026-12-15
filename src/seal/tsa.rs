@@ -1,0 +1,385 @@
+//! RFC 3161 time-stamp authority sealer.
+//!
+//! The sealer sends the SHA-384 imprint of `root.bin` to a TSA and stores the
+//! complete `TimeStampResp`. The answer is final at once.
+//!
+//! The TSA signs with a classical algorithm (RSA at freetsa.org). The
+//! operator ML-DSA signature on the tree head gives the post-quantum
+//! protection.
+//!
+//! shortcut: the library does not check the TSA signature or its
+//! certificate chain. Verify with
+//! `openssl ts -verify -data root.bin -in root.tsr -CAfile cacert.pem -untrusted tsa.crt`.
+
+mod der;
+
+use der::Reader;
+
+use super::{Attestation, BoxFuture, Sealer, Status, root_sha384};
+use crate::tree::Hash;
+use crate::{Error, Result};
+
+/// Backend name.
+const NAME: &str = "tsa";
+
+/// Default free TSA endpoint.
+pub const DEFAULT_URL: &str = "https://freetsa.org/tsr";
+
+/// DER of `AlgorithmIdentifier { id-sha384, NULL }`.
+const SHA384_ALGORITHM: [u8; 15] = [
+    0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02, 0x05, 0x00,
+];
+
+/// Contents of the `id-sha384` object identifier.
+const SHA384_OID: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
+
+/// Largest TSA response that the sealer accepts.
+const MAX_RESPONSE_LEN: usize = 64 * 1024;
+
+/// RFC 3161 sealer.
+#[derive(Debug, Clone)]
+pub struct Rfc3161 {
+    /// HTTP client with PQ-hybrid TLS.
+    client: reqwest::Client,
+    /// TSA endpoint URL.
+    url: String,
+}
+
+impl Rfc3161 {
+    /// Creates a sealer for the TSA at [`DEFAULT_URL`].
+    #[must_use]
+    pub fn new(client: reqwest::Client) -> Self {
+        Self::with_url(client, DEFAULT_URL)
+    }
+
+    /// Creates a sealer for the TSA at `url`.
+    #[must_use]
+    pub fn with_url(client: reqwest::Client, url: &str) -> Self {
+        Self {
+            client,
+            url: url.to_owned(),
+        }
+    }
+
+    /// Sends a request and returns the raw response body.
+    async fn post(&self, request: Vec<u8>) -> Result<Vec<u8>> {
+        let response = self
+            .client
+            .post(&self.url)
+            .header("Content-Type", "application/timestamp-query")
+            .body(request)
+            .send()
+            .await?
+            .error_for_status()?;
+
+        let body = response.bytes().await?;
+
+        if body.len() > MAX_RESPONSE_LEN {
+            return Err(sealer_error("TSA response too large".into()));
+        }
+
+        Ok(body.to_vec())
+    }
+}
+
+impl Sealer for Rfc3161 {
+    fn name(&self) -> &'static str {
+        NAME
+    }
+
+    fn file_name(&self) -> &'static str {
+        "root.tsr"
+    }
+
+    fn seal<'a>(&'a self, root: &'a Hash) -> BoxFuture<'a, Result<Attestation>> {
+        Box::pin(async move {
+            let nonce = random_nonce()?;
+            let imprint = root_sha384(root);
+            let response = self.post(build_request(&imprint, nonce)).await?;
+            let info = TstInfo::parse_response(&response)?;
+
+            if info.hashed_message != imprint || info.nonce.as_deref() != Some(nonce.as_slice()) {
+                return Err(sealer_error("TSA answer does not match the request".into()));
+            }
+
+            Ok(Attestation {
+                status: Status::Complete,
+                proof: response,
+                attested_time: Some(info.gen_time.clone()),
+                detail: Some(format!("serial {}", hex::encode(&info.serial))),
+            })
+        })
+    }
+
+    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()> {
+        let info = TstInfo::parse_response(proof)?;
+
+        if info.hash_oid != SHA384_OID || info.hashed_message != root_sha384(root) {
+            return Err(Error::Format("TSA imprint does not match the root".into()));
+        }
+
+        Ok(())
+    }
+}
+
+/// Returns an 8-byte positive nonce with a minimal DER encoding.
+fn random_nonce() -> Result<[u8; 8]> {
+    let mut nonce = [0u8; 8];
+    aws_lc_rs::rand::fill(&mut nonce)?;
+    // Clear the sign bit and set a low bit, so the first byte is 0x01..=0x7f.
+    nonce[0] = (nonce[0] & 0x7f) | 0x01;
+
+    Ok(nonce)
+}
+
+/// Builds the DER `TimeStampReq` for a SHA-384 imprint.
+///
+/// ```text
+/// TimeStampReq ::= SEQUENCE {
+///   version INTEGER (1), messageImprint MessageImprint,
+///   nonce INTEGER, certReq BOOLEAN (TRUE) }
+/// ```
+fn build_request(imprint: &[u8; 48], nonce: [u8; 8]) -> Vec<u8> {
+    let mut message_imprint = vec![0x30, 0x41];
+    message_imprint.extend_from_slice(&SHA384_ALGORITHM);
+    message_imprint.extend_from_slice(&[0x04, 0x30]);
+    message_imprint.extend_from_slice(imprint);
+
+    let mut body = vec![0x02, 0x01, 0x01];
+    body.extend_from_slice(&message_imprint);
+    body.extend_from_slice(&[0x02, 0x08]);
+    body.extend_from_slice(&nonce);
+    body.extend_from_slice(&[0x01, 0x01, 0xff]);
+
+    let len = u8::try_from(body.len()).expect("request body is 83 bytes");
+    let mut out = vec![0x30, len];
+    out.extend_from_slice(&body);
+
+    out
+}
+
+/// The fields of a `TSTInfo` that the sealer checks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TstInfo {
+    /// Contents of the hash algorithm OID of the message imprint.
+    hash_oid: Vec<u8>,
+    /// Hashed message of the imprint.
+    hashed_message: Vec<u8>,
+    /// Serial number of the token.
+    serial: Vec<u8>,
+    /// Generation time as RFC 3339 UTC.
+    gen_time: String,
+    /// Nonce of the request, when the TSA echoes it.
+    nonce: Option<Vec<u8>>,
+}
+
+impl TstInfo {
+    /// Extracts the `TSTInfo` from a complete `TimeStampResp`.
+    ///
+    /// ```text
+    /// TimeStampResp ::= SEQUENCE { status PKIStatusInfo, timeStampToken ContentInfo }
+    /// ContentInfo   ::= SEQUENCE { contentType OID, [0] SignedData }
+    /// SignedData    ::= SEQUENCE { version, digestAlgorithms SET,
+    ///                              encapContentInfo SEQUENCE { OID, [0] OCTET STRING }, ... }
+    /// ```
+    fn parse_response(response: &[u8]) -> Result<Self> {
+        let mut resp = Reader::new(response).nested(der::SEQUENCE)?;
+        check_status(resp.nested(der::SEQUENCE)?)?;
+
+        let mut content_info = resp.nested(der::SEQUENCE)?;
+        content_info.expect(der::OID)?;
+
+        let mut signed_data = content_info.nested(der::CONTEXT_0)?.nested(der::SEQUENCE)?;
+        signed_data.expect(der::INTEGER)?;
+        signed_data.expect(der::SET)?;
+
+        let mut encap = signed_data.nested(der::SEQUENCE)?;
+        encap.expect(der::OID)?;
+        let tst_info = encap.nested(der::CONTEXT_0)?.expect(der::OCTET_STRING)?;
+
+        Self::parse(tst_info)
+    }
+
+    /// Parses a DER `TSTInfo`.
+    ///
+    /// ```text
+    /// TSTInfo ::= SEQUENCE { version, policy, messageImprint, serialNumber,
+    ///                        genTime, accuracy OPTIONAL, ordering OPTIONAL,
+    ///                        nonce OPTIONAL, ... }
+    /// ```
+    fn parse(der_bytes: &[u8]) -> Result<Self> {
+        let mut info = Reader::new(der_bytes).nested(der::SEQUENCE)?;
+        info.expect(der::INTEGER)?;
+        info.expect(der::OID)?;
+
+        let mut imprint = info.nested(der::SEQUENCE)?;
+        let hash_oid = imprint.nested(der::SEQUENCE)?.expect(der::OID)?.to_vec();
+        let hashed_message = imprint.expect(der::OCTET_STRING)?.to_vec();
+
+        let serial = info.expect(der::INTEGER)?.to_vec();
+        let gen_time = format_generalized_time(info.expect(der::GENERALIZED_TIME)?)?;
+        let nonce = find_nonce(info)?;
+
+        Ok(Self {
+            hash_oid,
+            hashed_message,
+            serial,
+            gen_time,
+            nonce,
+        })
+    }
+}
+
+/// Checks that `PKIStatusInfo.status` is `granted` (0) or `grantedWithMods` (1).
+fn check_status(mut status_info: Reader<'_>) -> Result<()> {
+    match status_info.expect(der::INTEGER)? {
+        [0 | 1] => Ok(()),
+        other => Err(sealer_error(format!(
+            "TSA rejected the request, status {other:?}"
+        ))),
+    }
+}
+
+/// Returns the optional nonce after `genTime`, skipping `accuracy` and `ordering`.
+fn find_nonce(mut rest: Reader<'_>) -> Result<Option<Vec<u8>>> {
+    while let Some(tag) = rest.peek_tag() {
+        let (_, contents) = rest.any()?;
+
+        if tag == der::INTEGER {
+            return Ok(Some(contents.to_vec()));
+        }
+    }
+
+    Ok(None)
+}
+
+/// Converts a `GeneralizedTime` (`YYYYMMDDHHMMSS[.f]Z`) to RFC 3339 (`YYYY-MM-DDTHH:MM:SS[.f]Z`).
+fn format_generalized_time(raw: &[u8]) -> Result<String> {
+    let text =
+        std::str::from_utf8(raw).map_err(|_| Error::Format("genTime is not ASCII".into()))?;
+
+    let valid = text.len() >= 15
+        && text.ends_with('Z')
+        && text
+            .get(..14)
+            .is_some_and(|s| s.bytes().all(|b| b.is_ascii_digit()));
+
+    if !valid {
+        return Err(Error::Format(format!("unsupported genTime {text:?}")));
+    }
+
+    let part = |range: std::ops::Range<usize>| text.get(range).unwrap_or_default();
+
+    Ok(format!(
+        "{}-{}-{}T{}:{}:{}{}",
+        part(0..4),
+        part(4..6),
+        part(6..8),
+        part(8..10),
+        part(10..12),
+        part(12..14),
+        part(14..text.len()),
+    ))
+}
+
+/// Builds a sealer error for this backend.
+fn sealer_error(message: String) -> Error {
+    Error::Sealer {
+        backend: NAME,
+        message,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{TstInfo, build_request, format_generalized_time};
+
+    /// Wraps `contents` in a DER element with a short or 2-byte length.
+    fn tlv(tag: u8, contents: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag];
+
+        match u8::try_from(contents.len()) {
+            Ok(len) if len < 0x80 => out.push(len),
+            _ => {
+                let len = u16::try_from(contents.len()).expect("test element is short");
+                out.push(0x82);
+                out.extend_from_slice(&len.to_be_bytes());
+            }
+        }
+
+        out.extend_from_slice(contents);
+
+        out
+    }
+
+    /// Builds a minimal `TimeStampResp` around a `TSTInfo` for `imprint`.
+    fn response(status: u8, imprint: &[u8], nonce: &[u8]) -> Vec<u8> {
+        let alg = tlv(0x30, &tlv(0x06, &super::SHA384_OID));
+        let tst_info = tlv(
+            0x30,
+            &[
+                tlv(0x02, &[1]),
+                tlv(0x06, &[0x2a, 0x03]),
+                tlv(0x30, &[alg, tlv(0x04, imprint)].concat()),
+                tlv(0x02, &[0x12, 0x34]),
+                tlv(0x18, b"20261215120000Z"),
+                tlv(0x30, &tlv(0x02, &[1])),
+                tlv(0x02, nonce),
+            ]
+            .concat(),
+        );
+        let encap = tlv(
+            0x30,
+            &[tlv(0x06, &[0x2a]), tlv(0xa0, &tlv(0x04, &tst_info))].concat(),
+        );
+        let signed = tlv(0x30, &[tlv(0x02, &[3]), tlv(0x31, &[]), encap].concat());
+        let content_info = tlv(0x30, &[tlv(0x06, &[0x2a]), tlv(0xa0, &signed)].concat());
+
+        tlv(
+            0x30,
+            &[tlv(0x30, &tlv(0x02, &[status])), content_info].concat(),
+        )
+    }
+
+    #[test]
+    fn request_has_the_expected_der_layout() {
+        let request = build_request(&[0xab; 48], [0x11; 8]);
+        let expected = [
+            &[0x30, 0x53, 0x02, 0x01, 0x01, 0x30, 0x41][..],
+            &super::SHA384_ALGORITHM,
+            &[0x04, 0x30],
+            &[0xab; 48],
+            &[0x02, 0x08],
+            &[0x11; 8],
+            &[0x01, 0x01, 0xff],
+        ]
+        .concat();
+
+        assert_eq!(request, expected);
+    }
+
+    #[test]
+    fn response_fields_are_extracted() {
+        let info = TstInfo::parse_response(&response(0, &[0xcd; 48], &[0x42; 8])).expect("parse");
+
+        assert_eq!(info.hashed_message, [0xcd; 48]);
+        assert_eq!(info.hash_oid, super::SHA384_OID);
+        assert_eq!(info.serial, [0x12, 0x34]);
+        assert_eq!(info.gen_time, "2026-12-15T12:00:00Z");
+        assert_eq!(info.nonce.as_deref(), Some(&[0x42; 8][..]));
+    }
+
+    #[test]
+    fn rejected_status_fails() {
+        assert!(TstInfo::parse_response(&response(2, &[0xcd; 48], &[1])).is_err());
+    }
+
+    #[test]
+    fn generalized_time_with_fraction() {
+        assert_eq!(
+            format_generalized_time(b"20261215120000.123Z").expect("valid"),
+            "2026-12-15T12:00:00.123Z"
+        );
+        assert!(format_generalized_time(b"2026121512Z").is_err());
+    }
+}

@@ -1,0 +1,6 @@
+/target
+/demo-keys
+*.db
+*.db-shm
+*.db-wal
+/.playwright-mcp
