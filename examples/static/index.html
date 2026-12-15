@@ -430,7 +430,7 @@ function bindingChecks(b) {
   const row = check(b.bound, "TSA token signed, commits to root", b.status);
   if (!b.bound || rev.state === "not_applicable") return row;
   const good = rev.state === "good";
-  return row + `<li title="${esc(rev.detail || "")}"><i class="lamp ${good ? "" : "warn"}"></i><span>TSA certificate not revoked</span><span class="note">${good ? "CRL checked" : "unknown"}</span></li>`;
+  return row + `<li title="${esc(rev.detail || "")}"><i class="lamp ${good ? "" : "warn"}"></i><span>TSA certificate not revoked</span><span class="note">${good ? "CRL / OCSP" : "unknown"}</span></li>`;
 }
 
 function readingHtml(payload) {

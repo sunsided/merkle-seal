@@ -83,7 +83,7 @@ pub(super) fn verify(
     gen_time: &str,
     crl: Option<&Crl>,
     now: UnixTime,
-) -> Result<Revocation> {
+) -> Result<Checked> {
     let token = SignedData::parse(signed_data)?;
     let cert_hash = token.check_attributes()?;
     let cert_der = token.signer_cert(&cert_hash)?;
@@ -101,7 +101,7 @@ pub(super) fn verify(
     let anchor_cert = CertificateDer::from(anchor_der);
     let anchors = [anchor(&anchor_cert)?];
 
-    crl::status(
+    let crl = crl::status(
         &tsa_cert,
         &cert_der,
         &chain(&token.certs),
@@ -109,7 +109,24 @@ pub(super) fn verify(
         gen_time,
         crl,
         now,
-    )
+    )?;
+
+    Ok(Checked {
+        crl,
+        tsa_cert: cert_der.as_ref().to_vec(),
+        gen_time,
+    })
+}
+
+/// Result of a token check that passed.
+#[derive(Debug)]
+pub(super) struct Checked {
+    /// Revocation status from the CRL.
+    pub crl: Revocation,
+    /// DER of the TSA certificate that signed the token, for the OCSP query.
+    pub tsa_cert: Vec<u8>,
+    /// Time of the token.
+    pub gen_time: UnixTime,
 }
 
 impl<'a> SignedData<'a> {
@@ -271,15 +288,21 @@ fn first_ess_cert_id(mut values: Reader<'_>) -> Result<(&'static digest::Algorit
 ///
 /// The signer may use any algorithm that webpki supports for its key type.
 fn verify_signature(signer: &EndEntityCert<'_>, message: &[u8], signature: &[u8]) -> Result<()> {
-    let verified = webpki::ALL_VERIFICATION_ALGS
-        .iter()
-        .any(|alg| signer.verify_signature(*alg, message, signature).is_ok());
-
-    if verified {
+    if signed_by(signer, message, signature) {
         Ok(())
     } else {
         Err(invalid("the token signature does not verify"))
     }
+}
+
+/// Returns true when `signature` over `message` verifies with the key of `signer`.
+///
+/// The algorithm comes from the key and the signature; webpki tries every
+/// algorithm it supports and none other.
+pub(super) fn signed_by(signer: &EndEntityCert<'_>, message: &[u8], signature: &[u8]) -> bool {
+    webpki::ALL_VERIFICATION_ALGS
+        .iter()
+        .any(|alg| signer.verify_signature(*alg, message, signature).is_ok())
 }
 
 /// Verifies that `signer` chains to the pinned root, is valid at `gen_time` and may time-stamp.
@@ -355,7 +378,7 @@ pub(super) mod tests {
     const NOW: &str = "2026-12-15T12:00:00Z";
 
     /// Converts an RFC 3339 time for the tests.
-    fn at(rfc3339: &str) -> UnixTime {
+    pub(in crate::seal::tsa) fn at(rfc3339: &str) -> UnixTime {
         super::unix_time(rfc3339).expect("valid test time")
     }
 
@@ -379,7 +402,7 @@ pub(super) mod tests {
         let info = super::super::TstInfo::parse_response(response).expect("TSTInfo");
         let signed = super::super::signed_data(response).expect("signed data");
 
-        super::verify(signed, root, &info.gen_time, crl, at(now))
+        super::verify(signed, root, &info.gen_time, crl, at(now)).map(|c| c.crl)
     }
 
     #[test]
@@ -448,8 +471,12 @@ pub(super) mod tests {
     const ROOT: &[u8] = include_bytes!("freetsa-root.der");
 
     /// Returns the certificates in the fixture token, leaf first.
-    fn fixture_certs() -> Vec<Vec<u8>> {
-        let response = include_bytes!("../../../tests/fixtures/root.tsr");
+    pub(in crate::seal::tsa) fn fixture_certs() -> Vec<Vec<u8>> {
+        certs_of(include_bytes!("../../../tests/fixtures/root.tsr"))
+    }
+
+    /// Returns the certificates in the token of `response`, signer first in the fixtures.
+    pub(in crate::seal::tsa) fn certs_of(response: &[u8]) -> Vec<Vec<u8>> {
         let signed = super::super::signed_data(response).expect("signed data");
         let parsed = super::SignedData::parse(signed).expect("parse");
 

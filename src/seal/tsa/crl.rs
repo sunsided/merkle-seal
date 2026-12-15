@@ -26,9 +26,6 @@ use super::der::{self, Reader};
 use crate::seal::Revocation;
 use crate::{Error, Result};
 
-/// DER tag of `BIT STRING`.
-const BIT_STRING: u8 = 0x03;
-
 /// DER tag of `UTCTime`.
 const UTC_TIME: u8 = 0x17;
 
@@ -80,21 +77,32 @@ impl Crl {
         let mut list = Reader::new(&self.der).nested(der::SEQUENCE)?;
         let tbs = list.raw()?;
         list.expect(der::SEQUENCE)?;
-        let [0, signature @ ..] = list.expect(BIT_STRING)? else {
+        let [0, signature @ ..] = list.expect(der::BIT_STRING)? else {
             return Err(invalid("CRL signature has unused bits"));
         };
         let issuer = CertificateDer::from(issuer_der);
         let issuer = EndEntityCert::try_from(&issuer)
             .map_err(|e| invalid(&format!("CRL issuer certificate: {e}")))?;
-        let verified = webpki::ALL_VERIFICATION_ALGS
-            .iter()
-            .any(|alg| issuer.verify_signature(*alg, tbs, signature).is_ok());
-
-        if verified {
+        if super::token::signed_by(&issuer, tbs, signature) {
             Ok(())
         } else {
             Err(invalid("the pinned root did not sign the CRL"))
         }
+    }
+
+    /// Returns true when this CRL lists the certificate `cert_der`.
+    ///
+    /// Call it only for a CRL that [`Crl::check_signed_by`] accepted.
+    #[must_use]
+    pub fn lists(&self, cert_der: &[u8]) -> bool {
+        let Ok(serial) = serial(cert_der) else {
+            return false;
+        };
+
+        BorrowedCertRevocationList::from_der(&self.der)
+            .ok()
+            .map(CertRevocationList::from)
+            .is_some_and(|list| list.find_serial(serial).ok().flatten().is_some())
     }
 
     /// Returns true when this CRL is older than `other`, so it must not replace it.
@@ -207,7 +215,7 @@ fn revoked(
 ///
 /// Only the reasons that do not suggest a key compromise keep tokens from
 /// before the revocation. A missing reason code invalidates all tokens.
-fn token_survives(
+pub(super) fn token_survives(
     reason: Option<RevocationReason>,
     revoked_at: UnixTime,
     gen_time: UnixTime,
@@ -230,7 +238,7 @@ fn token_survives(
 /// ```text
 /// Certificate ::= SEQUENCE { tbsCertificate SEQUENCE { [0] version OPTIONAL, serialNumber INTEGER, ... }, ... }
 /// ```
-fn serial(cert_der: &[u8]) -> Result<&[u8]> {
+pub(super) fn serial(cert_der: &[u8]) -> Result<&[u8]> {
     let mut tbs = Reader::new(cert_der)
         .nested(der::SEQUENCE)?
         .nested(der::SEQUENCE)?;
@@ -275,7 +283,7 @@ fn validity(crl_der: &[u8]) -> Result<(UnixTime, Option<UnixTime>)> {
 /// Parses a DER `UTCTime` (`YYMMDDHHMMSSZ`) or `GeneralizedTime` (`YYYYMMDDHHMMSSZ`).
 ///
 /// RFC 5280 maps `UTCTime` years 50 to 99 to 1950 to 1999, and 00 to 49 to 2000 to 2049.
-fn der_time(tag: u8, raw: &[u8]) -> Result<UnixTime> {
+pub(super) fn der_time(tag: u8, raw: &[u8]) -> Result<UnixTime> {
     let text = std::str::from_utf8(raw).map_err(|_| invalid("CRL time is not ASCII"))?;
     let full = match (tag, text.get(..2).and_then(|y| y.parse::<u8>().ok())) {
         (UTC_TIME, Some(yy)) if yy >= 50 => format!("19{text}"),
@@ -296,7 +304,7 @@ fn der_time(tag: u8, raw: &[u8]) -> Result<UnixTime> {
 }
 
 /// Formats a time as `YYYY-MM-DD`, for messages.
-fn date(time: UnixTime) -> String {
+pub(super) fn date(time: UnixTime) -> String {
     i64::try_from(time.as_secs())
         .ok()
         .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())

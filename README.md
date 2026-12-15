@@ -321,7 +321,8 @@ Every RFC 3161 token is checked when it arrives and again at each audit and `ver
 5. **Chain**: the signer certificate chains to a **pinned root**, is valid at the token's
    `genTime` (not today, so old tokens stay valid), and has the `timeStamping` extended key
    usage. Chain building uses `rustls-webpki`, which the TLS stack already uses.
-6. **Revocation**: the signer certificate is checked against the CA's CRL (see below).
+6. **Revocation**: the signer certificate is checked against the CA's CRL and its OCSP
+   responder (see below).
 
 The default root is the freetsa.org root CA, compiled in from
 `src/seal/tsa/freetsa-root.der`, with the SHA-256 fingerprint
@@ -333,7 +334,7 @@ TSA, set its root with `Rfc3161::with_url(..).with_trust_anchor(root_der)`.
 > its fingerprint with the one that freetsa.org publishes
 > (`openssl x509 -inform DER -in src/seal/tsa/freetsa-root.der -noout -fingerprint -sha256`).
 
-### Revocation (CRL)
+### Revocation (CRL and OCSP)
 
 The sealer loads the CA's CRL (`FREETSA_CRL_URL`, plain HTTP: the CRL signature is what counts)
 when the log opens, before each seal, and on each upgrade pass, at most once an hour. The
@@ -343,7 +344,7 @@ verify with the key of the CA that issued the TSA certificate, and must be curre
 
 A revoked TSA certificate does not always break old tokens. RFC 3161 section 4 applies:
 
-| CRL entry | Token made before the revocation | Token made after |
+| CRL entry or OCSP `revoked` reason | Token made before the revocation | Token made after |
 |---|---|---|
 | reason unspecified, affiliationChanged, superseded, cessationOfOperation | valid | not trusted |
 | keyCompromise, cACompromise, any other reason, or no reason code | not trusted | not trusted |
@@ -362,9 +363,32 @@ the cached one. So nobody on the HTTP path can swap a good CRL for garbage, or f
 that hides a revocation, while the process runs. (Only CRLs that the root itself signs are
 accepted; a TSA under an intermediate CA gets status unknown.)
 
-Not checked: OCSP (webpki has no OCSP client), and an old but still current CRL replayed to a
-freshly started process, which has no cached CRL to compare with (freetsa's CRLs are valid for a
-year). The CRL is not stored as
+**OCSP.** The sealer also asks the CA's responder (`FREETSA_OCSP_URL`, set or turn off with
+`with_ocsp_url`; the URL never comes from a certificate). It asks right after each seal, and
+on each refresh about every TSA certificate that an audit saw, at most once an hour per
+certificate. An answer counts only when:
+
+1. the response is successful and of type `id-pkix-ocsp-basic`;
+2. the pinned root signed it, or a responder certificate that the root issued directly, that
+   has the `OCSPSigning` extended key usage, is valid now, and is not on the cached CRL
+   (freetsa uses such a delegated responder);
+3. it repeats the random 16-byte nonce of the request, so an old answer cannot be replayed;
+4. it has an entry for exactly the certificate asked about (issuer name hash, issuer key hash,
+   serial);
+5. its `thisUpdate` is not in the future.
+
+freetsa's answers have no `nextUpdate`, so an answer counts for 2 hours. A revocation counts
+for good, and a later "good" answer does not clear it.
+
+**Both together.** A revocation from either source that the token cannot outlive makes it
+untrusted; a "good" from the other source does not help. Otherwise the status is good when one
+current source says good, and unknown only when both are unknown. The nonce closes the replay
+gap of the CRL: a freshly started process that gets a replayed older CRL still gets a fresh,
+signed OCSP answer. Right after the log opens, the first audit knows the CRL only; the OCSP
+answers arrive with the next upgrade pass.
+
+Not checked: replay of an older but current CRL when the responder cannot be reached, and OCSP
+stapling (tokens carry no OCSP answer). Neither the CRL nor the OCSP answer is stored as
 evidence with the seal. Also not checked: validity after the TSA certificate expires in
 2040. That needs an evidence record (RFC 4998), which renews the time-stamp before the
 certificate or its algorithm becomes weak. The TSA signature is classical either way; the
@@ -388,7 +412,8 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 
 ## Limits
 
-- TSA tokens: CRL only (no OCSP), and no renewal before the TSA certificate expires (see above).
+- TSA tokens: CRL and OCSP checks are online, not stored as evidence; no renewal before the TSA
+  certificate expires (see above).
 - Bitcoin attestations are not checked against block headers (use `ots verify`).
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.

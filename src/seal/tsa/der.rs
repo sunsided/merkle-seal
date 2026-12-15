@@ -8,8 +8,17 @@ use crate::{Error, Result};
 /// Tag of `INTEGER`.
 pub const INTEGER: u8 = 0x02;
 
+/// Tag of `BIT STRING`.
+pub const BIT_STRING: u8 = 0x03;
+
 /// Tag of `OCTET STRING`.
 pub const OCTET_STRING: u8 = 0x04;
+
+/// Tag of `NULL`.
+pub const NULL: u8 = 0x05;
+
+/// Tag of `ENUMERATED`.
+pub const ENUMERATED: u8 = 0x0a;
 
 /// Tag of `OBJECT IDENTIFIER`.
 pub const OID: u8 = 0x06;
@@ -28,6 +37,35 @@ pub const CONTEXT_0: u8 = 0xa0;
 
 /// Tag of `[1]` (context-specific, constructed).
 pub const CONTEXT_1: u8 = 0xa1;
+
+/// Tag of `[2]` (context-specific, constructed).
+pub const CONTEXT_2: u8 = 0xa2;
+
+/// Encodes one DER element with `tag` around `contents`.
+///
+/// # Panics
+///
+/// Panics when `contents` is longer than 4 GiB, which no request that this crate builds is.
+#[must_use]
+pub fn encode(tag: u8, contents: &[u8]) -> Vec<u8> {
+    let len = u32::try_from(contents.len()).expect("DER element is shorter than 4 GiB");
+    let mut out = vec![tag];
+
+    match u8::try_from(len) {
+        Ok(short) if short < 0x80 => out.push(short),
+        _ => {
+            let bytes = len.to_be_bytes();
+            let skip = bytes.iter().take_while(|b| **b == 0).count();
+            let long = bytes.get(skip..).unwrap_or_default();
+            out.push(0x80 | u8::try_from(long.len()).expect("at most 4 length bytes"));
+            out.extend_from_slice(long);
+        }
+    }
+
+    out.extend_from_slice(contents);
+
+    out
+}
 
 /// A cursor over a sequence of DER elements.
 #[derive(Debug, Clone, Copy)]

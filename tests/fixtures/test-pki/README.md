@@ -12,3 +12,8 @@ Made with OpenSSL on 2026-12-15. The keys are not kept.
 - `older-empty.crl`: an empty CRL from the same CA with thisUpdate
   2026-01-01, still current. A replay of it must not replace a newer CRL
   that lists the revocation.
+- `ocsp-*.der`: OCSP answers to a request for the TSA certificate with
+  nonce `07` × 16. `good`, `superseded`, `key-compromise` and `unknown`
+  come from a responder that `ca.der` issued with EKU OCSPSigning;
+  `no-eku` from one without that EKU; `foreign` from one that an
+  unrelated CA issued.

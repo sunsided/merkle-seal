@@ -15,9 +15,11 @@
 
 mod crl;
 mod der;
+mod ocsp;
 mod token;
 
-use std::sync::{Arc, RwLock};
+use std::collections::HashMap;
+use std::sync::{Arc, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::UnixTime;
@@ -28,6 +30,7 @@ use super::{Attestation, BoxFuture, Revocation, Sealer, Status, root_sha384};
 use crate::tree::Hash;
 use crate::{Error, Result};
 use crl::Crl;
+use ocsp::{Answer, Query};
 
 /// Backend name.
 const NAME: &str = "tsa";
@@ -52,6 +55,15 @@ pub const FREETSA_ROOT: &[u8] = include_bytes!("tsa/freetsa-root.der");
 /// CRL of the freetsa.org root CA, which covers the TSA certificate.
 pub const FREETSA_CRL_URL: &str = "http://www.freetsa.org/crl/root_ca.crl";
 
+/// OCSP responder of the freetsa.org root CA.
+pub const FREETSA_OCSP_URL: &str = "http://www.freetsa.org:2560";
+
+/// Largest OCSP response that the sealer accepts.
+const MAX_OCSP_LEN: usize = 64 * 1024;
+
+/// Time after which [`Sealer::refresh`] asks the OCSP responder again about a certificate.
+const OCSP_MAX_AGE: Duration = Duration::from_secs(3600);
+
 /// Largest CRL that the sealer accepts.
 const MAX_CRL_LEN: usize = 1024 * 1024;
 
@@ -74,7 +86,15 @@ pub struct Rfc3161 {
     crl_url: Option<String>,
     /// Last CRL that loaded, shared by all clones, with the time it loaded.
     crl: Arc<RwLock<Option<(Crl, Instant)>>>,
+    /// OCSP responder URL. `None` turns OCSP off.
+    ocsp_url: Option<String>,
+    /// Verified OCSP answers by TSA certificate DER, with the time they loaded.
+    /// `None` marks a certificate that a check saw and that the next refresh asks about.
+    ocsp: Arc<RwLock<OcspCache>>,
 }
+
+/// Verified OCSP answers by TSA certificate DER, with the time they loaded.
+type OcspCache = HashMap<Vec<u8>, Option<(Answer, Instant)>>;
 
 impl Rfc3161 {
     /// Creates a sealer for the TSA at [`DEFAULT_URL`].
@@ -94,7 +114,95 @@ impl Rfc3161 {
             trust_anchor: FREETSA_ROOT.to_vec(),
             crl_url: Some(FREETSA_CRL_URL.to_owned()),
             crl: Arc::default(),
+            ocsp_url: Some(FREETSA_OCSP_URL.to_owned()),
+            ocsp: Arc::default(),
         }
+    }
+
+    /// Sets the OCSP responder. `None` turns OCSP off.
+    ///
+    /// The URL is fixed here and never taken from a certificate, so token
+    /// contents cannot send the sealer to other hosts.
+    #[must_use]
+    pub fn with_ocsp_url(mut self, url: Option<&str>) -> Self {
+        self.ocsp_url = url.map(str::to_owned);
+        self
+    }
+
+    /// Asks the responder about every TSA certificate that is new or whose answer is old.
+    ///
+    /// A failure only logs a warning; the status of that certificate stays as it was.
+    async fn refresh_ocsp(&self) {
+        if self.ocsp_url.is_none() {
+            return;
+        }
+
+        let due: Vec<Vec<u8>> = self
+            .ocsp
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .iter()
+            .filter(|(_, answer)| {
+                answer
+                    .as_ref()
+                    .is_none_or(|(_, loaded)| loaded.elapsed() >= OCSP_MAX_AGE)
+            })
+            .map(|(cert, _)| cert.clone())
+            .collect();
+
+        for cert in due {
+            if let Err(e) = self.query_ocsp(&cert).await {
+                tracing::warn!(error = %e, "TSA OCSP query failed; the cached status stays");
+            }
+        }
+    }
+
+    /// Asks the responder about one TSA certificate and caches the verified answer.
+    async fn query_ocsp(&self, tsa_cert: &[u8]) -> Result<()> {
+        let Some(url) = &self.ocsp_url else {
+            return Ok(());
+        };
+        let mut nonce = [0u8; 16];
+        aws_lc_rs::rand::fill(&mut nonce)?;
+        let query = Query::new(tsa_cert, &self.trust_anchor, nonce)?;
+        let response = self
+            .client
+            .post(url)
+            .header("Content-Type", "application/ocsp-request")
+            .body(query.request.clone())
+            .send()
+            .await?
+            .error_for_status()?;
+        let body = crate::http::read_limited(response, MAX_OCSP_LEN).await?;
+        let answer = query.verify(
+            &body,
+            &self.trust_anchor,
+            self.cached_crl().as_ref(),
+            UnixTime::now(),
+        )?;
+        let mut cache = self.ocsp.write().unwrap_or_else(PoisonError::into_inner);
+        let entry = cache.entry(tsa_cert.to_vec()).or_default();
+
+        // A revocation sticks: a later "good" must not clear it.
+        if entry.as_ref().is_some_and(|(old, _)| old.is_revoked()) && !answer.is_revoked() {
+            return Err(Error::Format(
+                "TSA OCSP check: a revoked certificate shows as good; keeping the revocation"
+                    .into(),
+            ));
+        }
+
+        *entry = Some((answer, Instant::now()));
+
+        Ok(())
+    }
+
+    /// Returns a copy of the cached CRL.
+    fn cached_crl(&self) -> Option<Crl> {
+        self.crl
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(|(crl, _)| crl.clone())
     }
 
     /// Sets where [`Sealer::refresh`] loads the CRL. `None` turns loading off.
@@ -125,10 +233,7 @@ impl Rfc3161 {
     fn store_crl(&self, crl: Crl) -> Result<()> {
         crl.check_signed_by(&self.trust_anchor)?;
 
-        let mut cached = self
-            .crl
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut cached = self.crl.write().unwrap_or_else(PoisonError::into_inner);
 
         if let Some((old, _)) = cached.as_ref()
             && crl.is_older_than(old)
@@ -147,7 +252,7 @@ impl Rfc3161 {
     fn crl_is_due(&self) -> bool {
         self.crl
             .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .as_ref()
             .is_none_or(|(_, loaded)| loaded.elapsed() >= CRL_MAX_AGE)
     }
@@ -181,21 +286,23 @@ impl Rfc3161 {
             return Err(Error::Format("TSA imprint does not match the root".into()));
         }
 
-        let crl = self
-            .crl
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-            .map(|(crl, _)| crl.clone());
-        let revocation = token::verify(
+        let now = UnixTime::now();
+        let checked = token::verify(
             signed_data(response)?,
             &self.trust_anchor,
             &info.gen_time,
-            crl.as_ref(),
-            UnixTime::now(),
+            self.cached_crl().as_ref(),
+            now,
         )?;
+        let ocsp = if self.ocsp_url.is_some() {
+            let mut cache = self.ocsp.write().unwrap_or_else(PoisonError::into_inner);
+            let answer = cache.entry(checked.tsa_cert).or_default();
+            ocsp::status(answer.as_ref().map(|(a, _)| a), checked.gen_time, now)?
+        } else {
+            Revocation::NotApplicable
+        };
 
-        Ok((info, revocation))
+        Ok((info, ocsp::combine(checked.crl, &ocsp)))
     }
 
     /// Sends a request and returns the raw response body.
@@ -233,6 +340,9 @@ impl Sealer for Rfc3161 {
             let nonce = random_nonce()?;
             let imprint = root_sha384(root);
             let response = self.post(build_request(&imprint, nonce)).await?;
+            self.verify(&response, &imprint)?;
+            // The check above marked a new TSA certificate; ask about it now, then check again.
+            self.refresh_ocsp().await;
             let (info, revocation) = self.verify(&response, &imprint)?;
 
             if info.nonce.as_deref() != Some(nonce.as_slice()) {
@@ -254,11 +364,15 @@ impl Sealer for Rfc3161 {
 
     fn refresh(&self) -> BoxFuture<'_, Result<()>> {
         Box::pin(async move {
-            if self.crl_is_due() {
-                self.load_crl().await?;
-            }
+            let crl = if self.crl_is_due() {
+                self.load_crl().await
+            } else {
+                Ok(())
+            };
 
-            Ok(())
+            self.refresh_ocsp().await;
+
+            crl
         })
     }
 
@@ -479,6 +593,40 @@ mod tests {
                 .with_crl(include_bytes!("../../tests/fixtures/freetsa.crl"))
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn ocsp_good_does_not_override_a_crl_revocation() {
+        let sealer = test_pki_sealer()
+            .with_crl(include_bytes!(
+                "../../tests/fixtures/test-pki/key-compromise.crl"
+            ))
+            .expect("CRL");
+        let tsr = include_bytes!("../../tests/fixtures/test-pki/test.tsr");
+        let root = include_bytes!("../../tests/fixtures/test-pki/ca.der");
+        let cert = super::token::tests::certs_of(tsr).remove(0);
+        let good = super::Query::new(&cert, root, [7; 16])
+            .expect("query")
+            .verify(
+                include_bytes!("../../tests/fixtures/test-pki/ocsp-good.der"),
+                root,
+                None,
+                super::token::tests::at("2026-12-15T13:10:00Z"),
+            )
+            .expect("verify");
+        sealer
+            .ocsp
+            .write()
+            .expect("lock")
+            .insert(cert, Some((good, std::time::Instant::now())));
+
+        let info = TstInfo::parse_response(tsr).expect("TSTInfo");
+        let imprint: [u8; 48] = info.hashed_message.as_slice().try_into().expect("SHA-384");
+        let error = sealer
+            .verify(tsr, &imprint)
+            .expect_err("revoked")
+            .to_string();
+        assert!(error.contains("KeyCompromise"), "{error}");
     }
 
     #[test]
