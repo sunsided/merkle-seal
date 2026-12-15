@@ -109,13 +109,15 @@ impl Default for DekPolicy {
 /// The log as far as this instance has read it from the database.
 ///
 /// Several instances can write to one database. Each one catches up with
-/// [`sync`] under the database write lock before it appends or seals, and
+/// [`AuditLog::sync`] under the database write lock before it appends or seals, and
 /// before it reads.
 struct Chain {
     /// Leaf hashes in log order.
     leaves: Vec<Hash>,
     /// Highest DEK id that any record header names, so a new key never reuses an id.
     max_header_dek: u64,
+    /// DEK id in the header of the last record, or 0 without records.
+    last_dek: u64,
     /// `created_at` of the last record, or empty without records.
     last_created_at: String,
 }
@@ -132,6 +134,7 @@ impl Chain {
 
         if let Ok(id) = dek::key_id(&row.envelope) {
             self.max_header_dek = self.max_header_dek.max(id);
+            self.last_dek = id;
         }
 
         self.last_created_at.clone_from(&row.created_at);
@@ -325,7 +328,7 @@ impl AuditLog {
 
         let mut chain = self.inner.chain.lock().await;
         let mut tx = store::begin_write(&self.inner.pool).await?;
-        let caught_up = sync(&mut *tx, &mut chain).await?;
+        let caught_up = self.sync(&mut *tx, &mut chain).await?;
 
         let idx = chain.len();
         let created_at = not_before(now_rfc3339(), &chain.last_created_at)?;
@@ -465,23 +468,103 @@ impl AuditLog {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Reads the records that `chain` does not hold yet, checks them and adds them.
+    ///
+    /// Returns the new records, so the caller can send their events. Run it
+    /// under the database write lock before an append or a seal, so the index
+    /// and the root include the records of all instances. A row that fails a
+    /// check stops the catch-up: the rows before it stay in the chain.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] when the read fails, and [`Error::Format`] when the
+    /// stored indexes have a gap or a row fails [`AuditLog::check_written_by_log`].
+    async fn sync(
+        &self,
+        db: impl sqlx::SqliteExecutor<'_>,
+        chain: &mut Chain,
+    ) -> Result<Vec<Record>> {
+        let rows = store::records_from(db, chain.len()).await?;
+        let mut records = Vec::with_capacity(rows.len());
+
+        for row in rows {
+            if row.idx != chain.len() {
+                return Err(Error::Format(format!(
+                    "record {} follows record {}: the indexes have a gap",
+                    row.idx,
+                    chain.len().saturating_sub(1)
+                )));
+            }
+
+            self.check_written_by_log(&row, chain).await?;
+            let leaf = leaf_of(&row);
+            chain.push(&row, leaf);
+            records.push(record_of(&row, leaf));
+        }
+
+        Ok(records)
+    }
+
+    /// Checks that an instance with the keys of this log wrote `row`, before a seal can cover it.
+    ///
+    /// The AES-GCM tag under the DEK of the record, with the record AAD
+    /// (index, time, kind), shows this: only a holder of the KEK can make
+    /// it. A record of an erased key cannot decrypt. So the key ids must
+    /// never go back along the log: an append always uses the newest key,
+    /// and the record after an erasure uses a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the key id is older than that of the
+    /// record before, or the envelope does not decrypt for another reason
+    /// than an erased key.
+    async fn check_written_by_log(&self, row: &RecordRow, chain: &Chain) -> Result<()> {
+        let key = dek::key_id(&row.envelope)?;
+
+        if key < chain.last_dek {
+            return Err(Error::Format(format!(
+                "record {}: data key {key} is older than key {} of the record before",
+                row.idx, chain.last_dek
+            )));
+        }
+
+        match self.decrypt_row(row).await {
+            Ok(_) | Err(Error::KeyErased(_)) => Ok(()),
+            Err(e) => Err(Error::Format(format!(
+                "record {}: no instance of this log wrote it ({e})",
+                row.idx
+            ))),
+        }
+    }
+
     /// Locks the chain and catches it up with the database.
     ///
-    /// A failed read keeps the chain as it was and logs a warning: readers
-    /// then work on what this instance saw so far.
+    /// A failed catch-up keeps the chain as far as it got and logs a
+    /// warning: readers then work on what this instance saw so far.
     async fn synced_chain(&self) -> tokio::sync::MutexGuard<'_, Chain> {
+        let (chain, failure) = self.try_synced_chain().await;
+
+        if let Some(e) = failure {
+            tracing::warn!(error = %e, "could not add new records");
+        }
+
+        chain
+    }
+
+    /// Locks the chain and catches it up with the database, and returns the error of a failed catch-up.
+    async fn try_synced_chain(&self) -> (tokio::sync::MutexGuard<'_, Chain>, Option<Error>) {
         let mut chain = self.inner.chain.lock().await;
 
-        match sync(&self.inner.pool, &mut chain).await {
+        match self.sync(&self.inner.pool, &mut chain).await {
             Ok(caught_up) => {
                 for record in caught_up {
                     self.emit(Event::Appended(record));
                 }
-            }
-            Err(e) => tracing::warn!(error = %e, "could not read new records"),
-        }
 
-        chain
+                (chain, None)
+            }
+            Err(e) => (chain, Some(e)),
+        }
     }
 
     /// Decrypts the envelope of a row: loads its DEK, unwraps it with the KEK, then opens the record.
@@ -623,7 +706,7 @@ impl AuditLog {
         let mut tx = store::begin_write(&self.inner.pool).await?;
         // Read the last seal before the catch-up, so a valid seal never covers more than the chain.
         let last = store::last_seal(&mut *tx).await?;
-        let caught_up = sync(&mut *tx, &mut chain).await?;
+        let caught_up = self.sync(&mut *tx, &mut chain).await?;
         let size = chain.len();
         let sealed = self.check_last_seal(last, size)?.map_or(0, |(s, _)| s);
 
@@ -673,17 +756,8 @@ impl AuditLog {
         let Some(seal) = seal else {
             return Ok(None);
         };
-        let signed = Hash::try_from(seal.root.as_slice()).is_ok_and(|root| {
-            sth::verify(
-                &self.inner.keys,
-                seal.tree_size,
-                &root,
-                &seal.created_at,
-                &seal.sth_sig,
-            )
-        });
 
-        if !signed {
+        if self.signed_root(&seal).is_none() {
             return Err(Error::Format(format!(
                 "seal {}: the signature does not verify with the key of this instance",
                 seal.id
@@ -700,10 +774,24 @@ impl AuditLog {
         Ok(Some((seal.tree_size, seal.created_at)))
     }
 
+    /// Returns the root of `seal` when its signature verifies with the key of this instance.
+    fn signed_root(&self, seal: &store::SealRow) -> Option<Hash> {
+        let root = Hash::try_from(seal.root.as_slice()).ok()?;
+
+        sth::verify(
+            &self.inner.keys,
+            seal.tree_size,
+            &root,
+            &seal.created_at,
+            &seal.sth_sig,
+        )
+        .then_some(root)
+    }
+
     /// Sends seals again to the timestamp services that have no proof or only a failed one.
     ///
     /// A seal row can stay without proofs when its instance stops between
-    /// the commit and the service calls. Only seals older than `min_age` are
+    /// the commit and the service calls. Only signed seals older than `min_age` are
     /// sent, so a call does not race the instance that still submits. At most
     /// [`RESUBMIT_LIMIT`] submissions run per call. The new proof never
     /// replaces a proof that another instance stored in the meantime.
@@ -719,14 +807,15 @@ impl AuditLog {
         let mut sent = 0;
 
         for seal in store::seals(&self.inner.pool).await? {
-            let old_enough = age(&seal.created_at, &now).is_some_and(|a| a >= min_age);
-            let Ok(root) = Hash::try_from(seal.root.as_slice()) else {
-                continue;
-            };
-
-            if !old_enough {
+            if age(&seal.created_at, &now).is_none_or(|a| a < min_age) {
                 continue;
             }
+
+            // Never send a forged root to the services; the audit reports the seal.
+            let Some(root) = self.signed_root(&seal) else {
+                tracing::warn!(seal = seal.id, "seal signature does not verify; not sent");
+                continue;
+            };
 
             for sealer in &self.inner.sealers {
                 if sent >= RESUBMIT_LIMIT || has_proof(&proofs, seal.id, sealer.name()) {
@@ -970,37 +1059,6 @@ async fn run_sealer(sealer: &dyn Sealer, root: &Hash) -> Attestation {
     }
 }
 
-/// Reads the records that `chain` does not hold yet and adds them.
-///
-/// Returns the new records, so the caller can send their events. Run it
-/// under the database write lock before an append or a seal, so the index
-/// and the root include the records of all instances.
-///
-/// # Errors
-///
-/// Returns [`Error::Db`] when the read fails, and [`Error::Format`] when the
-/// stored indexes have a gap.
-async fn sync(db: impl sqlx::SqliteExecutor<'_>, chain: &mut Chain) -> Result<Vec<Record>> {
-    let rows = store::records_from(db, chain.len()).await?;
-    let mut records = Vec::with_capacity(rows.len());
-
-    for row in rows {
-        if row.idx != chain.len() {
-            return Err(Error::Format(format!(
-                "record {} follows record {}: the indexes have a gap",
-                row.idx,
-                chain.len().saturating_sub(1)
-            )));
-        }
-
-        let leaf = leaf_of(&row);
-        chain.push(&row, leaf);
-        records.push(record_of(&row, leaf));
-    }
-
-    Ok(records)
-}
-
 /// Returns the public view of a stored row.
 fn record_of(row: &RecordRow, leaf: Hash) -> Record {
     Record {
@@ -1056,13 +1114,14 @@ fn has_proof(proofs: &[store::ProofRow], seal_id: i64, backend: &str) -> bool {
 
 /// Builds the chain from the rows that `open` loaded, up to the first gap in the indexes.
 ///
-/// After a gap, [`sync`] fails, so appends and seals fail closed until an
+/// After a gap, [`AuditLog::sync`] fails, so appends and seals fail closed until an
 /// operator repairs the log. The highest DEK id counts all rows, so a new
 /// key never reuses an id.
 fn chain_of(rows: &[RecordRow], max_stored_dek: Option<u64>) -> Chain {
     let mut chain = Chain {
         leaves: Vec::with_capacity(rows.len()),
         max_header_dek: 0,
+        last_dek: 0,
         last_created_at: String::new(),
     };
 

@@ -54,10 +54,13 @@ seal rows survive**. Someone with write access to the database can also delete s
 or truncate the log back to an older seal and append different records. The database alone
 cannot reveal that. Keep the latest signed tree head (`root.bin` + `sth.sig`, or just the
 signed size) outside the database — e.g. publish it, or let auditors pull it — and compare.
-Records appended after the last seal are only protected once sealed. Rows that someone writes
-straight into the database before the next seal look like the records of another instance,
-and the next seal covers them; the log cannot tell them apart without a per-record writer
-signature.
+Records appended after the last seal are only protected once sealed. A running instance
+checks every record of another instance before a seal can cover it: the envelope must
+decrypt under its DEK with the record AAD (index, time, kind), and the DEK ids must never go
+back along the log. Only a holder of the KEK can make such a record, so rows written straight
+into the database stop appends and seals, and the audit reports them. Two gaps remain: an
+attacker who holds the KEK, and rows written while no instance runs (`open` loads rows
+without these checks).
 
 After a deleted record and a restart, `append` and `seal_now` fail (the record indexes have a
 gap): the log fails closed until an operator repairs it.
@@ -301,7 +304,8 @@ service. The database decides the order of records, not a process:
   database write lock first (`BEGIN IMMEDIATE` on SQLite; `pg_advisory_xact_lock` would take
   this role on PostgreSQL). Writers of all instances queue on it (busy timeout 30 s).
 - **Catch up first.** Under the lock, an instance reads the records it has not seen yet, checks
-  that their indexes have no gap, and adds their leaves. Only then does it take the next index,
+  that their indexes have no gap and that an instance with the log's keys wrote them (see
+  [How trust works](#how-trust-works)), and adds their leaves. Only then does it take the next index,
   or sign a tree head. So no two instances use the same index, and every seal covers the
   records of all instances. Reads (`verify_record`, proofs, `snapshot`, `audit`) catch up too,
   and the instance sends `appended` events for the records of the others.

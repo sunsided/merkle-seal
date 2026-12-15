@@ -311,3 +311,73 @@ async fn seal_without_proofs_is_sent_again() {
         0
     );
 }
+
+#[tokio::test]
+async fn row_written_past_the_library_is_not_sealed() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+
+    // A real envelope at the wrong index: its AAD does not match, so no instance wrote it.
+    sqlx::query(
+        "INSERT INTO records SELECT 2, created_at, kind, envelope, leaf_hash, dek_id \
+         FROM records WHERE idx = 1",
+    )
+    .execute(a.pool())
+    .await
+    .expect("inject");
+
+    assert!(b.seal_now().await.is_err(), "seal must not sign the row");
+    assert!(
+        b.append("test", &json!({})).await.is_err(),
+        "append must fail closed"
+    );
+    assert_ne!(
+        b.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn row_of_an_erased_key_cannot_be_added() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+    assert!(a.erase_dek(1).await.expect("erase"));
+
+    // Record 2 is the dek-erased record on key 2. A copy of record 1 names erased key 1.
+    sqlx::query(
+        "INSERT INTO records SELECT 3, created_at, kind, envelope, leaf_hash, dek_id \
+         FROM records WHERE idx = 1",
+    )
+    .execute(a.pool())
+    .await
+    .expect("inject");
+
+    let err = b.seal_now().await.expect_err("seal must not sign the row");
+    assert!(err.to_string().contains("older than key 2"), "{err}");
+    assert!(b.append("test", &json!({})).await.is_err());
+}
+
+#[tokio::test]
+async fn forged_seal_is_not_sent_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+
+    sqlx::query(
+        "INSERT INTO seals (tree_size, root, created_at, sth_sig) \
+         VALUES (1, zeroblob(48), '2026-01-01T00:00:00.000Z', X'00')",
+    )
+    .execute(a.pool())
+    .await
+    .expect("forge");
+
+    let sent = a
+        .resubmit_unproven(std::time::Duration::ZERO)
+        .await
+        .expect("resubmit");
+    assert_eq!(sent, 0);
+}

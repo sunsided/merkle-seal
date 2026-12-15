@@ -106,10 +106,14 @@ impl AuditLog {
         // exactly that many records. Every seal then covers records that the check sees.
         let seals = store::seals(&self.inner.pool).await?;
         let proofs = store::proofs(&self.inner.pool, false).await?;
-        let size = self.synced_chain().await.len();
+        let (chain, failure) = self.try_synced_chain().await;
+        let size = chain.len();
+        drop(chain);
         let fresh = self.fresh_leaves(Some(size)).await?;
 
         let mut problems = self.compare_with_memory(&fresh, size).await;
+        problems
+            .extend(failure.map(|e| format!("records after the first {size} are not added: {e}")));
         problems.extend(
             store::created_at_regressions(&self.inner.pool, size)
                 .await?
