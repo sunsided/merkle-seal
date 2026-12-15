@@ -1,16 +1,14 @@
-//! Hybrid post-quantum envelope encryption for record payloads.
+//! Key encryption key (KEK): hybrid post-quantum wrapping of data keys.
 //!
-//! Each envelope uses a fresh ML-KEM-768 encapsulation and a fresh ephemeral
-//! X25519 key. HKDF-SHA384 combines both shared secrets, so the key stays
+//! The KEK is the operator's ML-KEM-768 + X25519 key pair. Each wrap uses a
+//! fresh ML-KEM-768 encapsulation and a fresh ephemeral X25519 key.
+//! HKDF-SHA384 combines both shared secrets, so the wrapping key stays
 //! secret while at least one of the two schemes is unbroken. AES-256-GCM
-//! encrypts the payload.
+//! encrypts the data key.
 //!
 //! ```text
-//! envelope = version(1) || kem_ct(1088) || epk(32) || nonce(12) || ciphertext || tag(16)
+//! wrapped = version(1) || kem_ct(1088) || epk(32) || nonce(12) || ciphertext || tag(16)
 //! ```
-//!
-//! shortcut: one KEM operation per record costs about 1.2 KB of space per
-//! record. Change to a per-epoch data key when the record volume grows.
 
 use aws_lc_rs::aead::{AES_256_GCM, Aad, LessSafeKey, NONCE_LEN, Nonce, UnboundKey};
 use aws_lc_rs::agreement::{self, EphemeralPrivateKey, UnparsedPublicKey, X25519};
@@ -20,7 +18,7 @@ use aws_lc_rs::kem::{Ciphertext, EncapsulationKey, ML_KEM_768};
 use super::keys::{Keys, PublicKeys};
 use crate::{Error, Result};
 
-/// Format version of the envelope.
+/// Format version of a wrapped value.
 const VERSION: u8 = 1;
 
 /// Length of an ML-KEM-768 ciphertext in bytes.
@@ -32,22 +30,22 @@ const EPK_LEN: usize = 32;
 /// Length of the AES-GCM tag in bytes.
 const TAG_LEN: usize = 16;
 
-/// Length of the envelope header before the ciphertext.
+/// Length of the wrapped value header before the ciphertext.
 const HEADER_LEN: usize = 1 + KEM_CT_LEN + EPK_LEN + NONCE_LEN;
 
 /// Domain separation label for the key derivation.
-const KDF_LABEL: &[u8] = b"merkle-seal envelope v1";
+const KDF_LABEL: &[u8] = b"merkle-seal kek wrap v1";
 
-/// Encrypts `plaintext` to the operator public keys.
+/// Wraps (encrypts) `plaintext` to the operator public keys.
 ///
-/// `aad` binds the envelope to its record, so an envelope that moves to a
-/// different record does not decrypt.
+/// `aad` binds the wrapped value to its owner, so a value that moves to a
+/// different owner does not unwrap.
 ///
 /// # Errors
 ///
 /// Returns [`Error::Key`] when a public key is invalid, and
 /// [`Error::Crypto`] when an encryption step fails.
-pub fn seal(recipient: &PublicKeys, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+pub fn wrap(recipient: &PublicKeys, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let kem_pub = EncapsulationKey::new(&ML_KEM_768, &recipient.ml_kem_768)
         .map_err(|_| Error::Key("ML-KEM-768 public key".into()))?;
     let (kem_ct, kem_ss) = kem_pub.encapsulate()?;
@@ -89,15 +87,15 @@ pub fn seal(recipient: &PublicKeys, aad: &[u8], plaintext: &[u8]) -> Result<Vec<
     Ok(out)
 }
 
-/// Decrypts an envelope with the operator private keys.
+/// Unwraps (decrypts) a wrapped value with the operator private keys.
 ///
 /// # Errors
 ///
-/// Returns [`Error::Format`] when the envelope is too short or has an unknown
+/// Returns [`Error::Format`] when the wrapped value is too short or has an unknown
 /// version, and [`Error::Crypto`] when authentication fails. Authentication
 /// fails for a wrong key, a changed ciphertext or a changed `aad`.
-pub fn open(keys: &Keys, aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>> {
-    let parts = Parts::parse(envelope)?;
+pub fn unwrap(keys: &Keys, aad: &[u8], wrapped: &[u8]) -> Result<Vec<u8>> {
+    let parts = Parts::parse(wrapped)?;
 
     let kem_ss = keys.kem().decapsulate(Ciphertext::from(parts.kem_ct))?;
     let x_ss = agreement::agree(
@@ -119,7 +117,7 @@ pub fn open(keys: &Keys, aad: &[u8], envelope: &[u8]) -> Result<Vec<u8>> {
     let mut body = parts.body.to_vec();
     let plaintext_len = key
         .open_in_place(nonce, Aad::from(aad), &mut body)
-        .map_err(|_| Error::Crypto("envelope authentication failed"))?
+        .map_err(|_| Error::Crypto("KEK unwrap authentication failed"))?
         .len();
     body.truncate(plaintext_len);
 
@@ -150,7 +148,7 @@ fn derive_key(
     Ok(LessSafeKey::new(UnboundKey::from(okm)))
 }
 
-/// Borrowed fields of a parsed envelope.
+/// Borrowed fields of a parsed wrapped value.
 struct Parts<'a> {
     /// ML-KEM-768 ciphertext.
     kem_ct: &'a [u8],
@@ -163,16 +161,16 @@ struct Parts<'a> {
 }
 
 impl<'a> Parts<'a> {
-    /// Splits an envelope into its fields and checks the length and version.
+    /// Splits a wrapped value into its fields and checks the length and version.
     fn parse(envelope: &'a [u8]) -> Result<Self> {
         if envelope.len() < HEADER_LEN + TAG_LEN {
-            return Err(Error::Format("envelope too short".into()));
+            return Err(Error::Format("wrapped value too short".into()));
         }
 
         let (version, rest) = envelope.split_at(1);
 
         if version != [VERSION] {
-            return Err(Error::Format("unknown envelope version".into()));
+            return Err(Error::Format("unknown wrap version".into()));
         }
 
         let (kem_ct, rest) = rest.split_at(KEM_CT_LEN);
@@ -190,7 +188,7 @@ impl<'a> Parts<'a> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEADER_LEN, open, seal};
+    use super::{HEADER_LEN, unwrap as open, wrap as seal};
     use crate::crypto::Keys;
 
     #[test]

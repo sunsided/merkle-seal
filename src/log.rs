@@ -8,7 +8,11 @@
 //!     participant DB as SQLite
 //!     participant Ext as OTS / TSA
 //!     App->>Log: append(kind, json)
-//!     Log->>Log: encrypt (ML-KEM-768 + X25519)
+//!     opt epoch full or old
+//!         Log->>Log: new DEK, wrap with KEK (ML-KEM-768 + X25519)
+//!         Log->>DB: INSERT dek
+//!     end
+//!     Log->>Log: encrypt (AES-256-GCM, DEK)
 //!     Log->>DB: INSERT record
 //!     Log->>Log: push SHA-384 leaf
 //!     App->>Log: seal_now()
@@ -34,7 +38,8 @@ use time::macros::format_description;
 use tokio::sync::{Mutex, broadcast};
 use tokio::task::JoinHandle;
 
-use crate::crypto::{Keys, envelope, sth};
+use crate::crypto::dek::{self, Dek};
+use crate::crypto::{Keys, sth};
 use crate::seal::{Attestation, Sealer, Status};
 use crate::store::{self, RecordRow};
 use crate::tree::{self, Hash, Sha384, TreeHasher as _};
@@ -53,6 +58,56 @@ pub const MAX_PAYLOAD_LEN: usize = 1024 * 1024;
 /// Largest `kind` string of one record, in bytes.
 pub const MAX_KIND_LEN: usize = 256;
 
+/// When the log starts a new data encryption key (DEK).
+///
+/// The log rotates the DEK before an append when the current key has
+/// encrypted `max_records` records, or is older than `max_age`. A restart
+/// also starts a new key.
+#[derive(Debug, Clone, Copy)]
+pub struct DekPolicy {
+    /// Most records that one DEK encrypts. Must be at least 1.
+    pub max_records: u64,
+    /// Longest time that one DEK stays in use.
+    pub max_age: Duration,
+}
+
+impl Default for DekPolicy {
+    /// 1024 records or one hour, whichever comes first.
+    fn default() -> Self {
+        Self {
+            max_records: 1024,
+            max_age: Duration::from_secs(3600),
+        }
+    }
+}
+
+/// The DEK that new records use, and the id of the next one.
+struct DekSlot {
+    /// Rotation policy.
+    policy: DekPolicy,
+    /// Id for the next DEK. One more than the highest stored id.
+    next_id: u64,
+    /// The key in use, or `None` until the first append after open.
+    active: Option<ActiveDek>,
+}
+
+/// A DEK in use for appends.
+struct ActiveDek {
+    /// The unwrapped key.
+    dek: Dek,
+    /// When the key was created.
+    created: Instant,
+    /// Number of records that the key encrypted.
+    used: u64,
+}
+
+impl ActiveDek {
+    /// Returns true when `policy` requires a new key before the next record.
+    fn is_spent(&self, policy: &DekPolicy) -> bool {
+        self.used >= policy.max_records || self.created.elapsed() >= policy.max_age
+    }
+}
+
 /// Handle to the audit log. Clones share the same log.
 #[derive(Clone)]
 pub struct AuditLog {
@@ -70,6 +125,8 @@ struct Inner {
     sealers: Vec<Arc<dyn Sealer>>,
     /// Leaf hashes in log order. The lock also serializes appends.
     leaves: Mutex<Vec<Hash>>,
+    /// The DEK for appends. Lock it only while you hold `leaves`.
+    dek: Mutex<DekSlot>,
     /// Tree size of the latest seal. The lock serializes seals.
     sealed_size: Mutex<u64>,
     /// Event channel.
@@ -86,13 +143,29 @@ impl AuditLog {
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Db`] when the database cannot be read.
+    /// Returns [`Error::Db`] when the database cannot be read, and
+    /// [`Error::Format`] when the database holds records but no data keys.
+    /// Such a database comes from a version before DEK support; reset it.
     ///
     /// # Panics
     ///
     /// Does not panic: no clone of the log exists before `open` returns.
-    pub async fn open(pool: SqlitePool, keys: Keys, sealers: Vec<Arc<dyn Sealer>>) -> Result<Self> {
+    pub async fn open(
+        pool: SqlitePool,
+        keys: Keys,
+        sealers: Vec<Arc<dyn Sealer>>,
+        policy: DekPolicy,
+    ) -> Result<Self> {
         let rows = store::records(&pool, None).await?;
+        let max_dek_id = store::max_dek_id(&pool).await?;
+
+        if max_dek_id.is_none() && !rows.is_empty() {
+            return Err(Error::Format(
+                "the database has records without data keys (envelope v1); reset the database"
+                    .into(),
+            ));
+        }
+
         let leaves: Vec<Hash> = rows.iter().map(leaf_of).collect();
         let sealed_size = store::seals(&pool).await?.last().map_or(0, |s| s.tree_size);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
@@ -103,6 +176,11 @@ impl AuditLog {
                 keys,
                 sealers,
                 leaves: Mutex::new(leaves),
+                dek: Mutex::new(DekSlot {
+                    policy,
+                    next_id: max_dek_id.map_or(1, |id| id.saturating_add(1)),
+                    active: None,
+                }),
                 sealed_size: Mutex::new(sealed_size),
                 events,
                 open_audit: AuditReport::default(),
@@ -178,11 +256,9 @@ impl AuditLog {
 
         let idx = u64::try_from(leaves.len()).expect("usize fits in u64");
         let created_at = now_rfc3339();
-        let envelope = envelope::seal(
-            self.inner.keys.public(),
-            &record_aad(idx, &created_at, kind),
-            &plaintext,
-        )?;
+        let envelope = self
+            .encrypt_next(&record_aad(idx, &created_at, kind), &plaintext)
+            .await?;
 
         let mut row = RecordRow {
             idx,
@@ -210,6 +286,49 @@ impl AuditLog {
         Ok(record)
     }
 
+    /// Encrypts one record payload with the active DEK, and rotates the DEK first when needed.
+    ///
+    /// The caller holds the `leaves` lock. A new DEK is stored before any
+    /// record uses it, so no record ever names a missing key.
+    async fn encrypt_next(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let mut slot = self.inner.dek.lock().await;
+        let policy = slot.policy;
+
+        if slot.active.as_ref().is_none_or(|a| a.is_spent(&policy)) {
+            let id = slot.next_id;
+            let (dek, wrapped) = Dek::generate(id, self.inner.keys.public())?;
+            store::insert_dek(&self.inner.pool, id, &now_rfc3339(), &wrapped).await?;
+            slot.next_id = id
+                .checked_add(1)
+                .ok_or_else(|| Error::Format("DEK ids exhausted".into()))?;
+            slot.active = Some(ActiveDek {
+                dek,
+                created: Instant::now(),
+                used: 0,
+            });
+            tracing::info!(dek_id = id, "started a new data key");
+        }
+
+        let active = slot.active.as_mut().expect("active DEK set above");
+        let envelope = active.dek.encrypt(aad, plaintext)?;
+        active.used = active.used.saturating_add(1);
+
+        Ok(envelope)
+    }
+
+    /// Decrypts the envelope of a row: loads its DEK, unwraps it with the KEK, then opens the record.
+    async fn decrypt_row(&self, row: &RecordRow) -> Result<Vec<u8>> {
+        let id = dek::key_id(&row.envelope)?;
+        let wrapped = store::dek(&self.inner.pool, id)
+            .await?
+            .ok_or_else(|| Error::Format(format!("data key {id} is missing")))?;
+
+        Dek::unwrap(id, &self.inner.keys, &wrapped)?.decrypt(
+            &record_aad(row.idx, &row.created_at, &row.kind),
+            &row.envelope,
+        )
+    }
+
     /// Decrypts the payload of record `idx`.
     ///
     /// # Errors
@@ -221,10 +340,7 @@ impl AuditLog {
             .await?
             .ok_or(Error::NotFound(idx))?;
 
-        Ok(serde_json::from_slice(&decrypt_row(
-            &self.inner.keys,
-            &row,
-        )?)?)
+        Ok(serde_json::from_slice(&self.decrypt_row(&row).await?)?)
     }
 
     /// Signs the current tree head and submits it to all sealers.
@@ -488,15 +604,6 @@ fn record_aad(idx: u64, created_at: &str, kind: &str) -> Vec<u8> {
     crate::framing::put_bytes(&mut aad, kind.as_bytes());
 
     aad
-}
-
-/// Decrypts the envelope of a row.
-fn decrypt_row(keys: &Keys, row: &RecordRow) -> Result<Vec<u8>> {
-    envelope::open(
-        keys,
-        &record_aad(row.idx, &row.created_at, &row.kind),
-        &row.envelope,
-    )
 }
 
 /// Returns the current time as RFC 3339 UTC with milliseconds.

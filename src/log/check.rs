@@ -1,7 +1,8 @@
 //! Integrity checks: per-record verification and the full audit.
 
 use super::types::{AuditReport, BindingCheck, SealCheck, SealInfo, Verification};
-use super::{AuditLog, Event, decrypt_row, leaf_of};
+use super::{AuditLog, Event, leaf_of};
+use crate::crypto::dek;
 use crate::crypto::sth;
 use crate::seal::Status;
 use crate::store::{self, ProofRow, SealRow};
@@ -31,12 +32,13 @@ impl AuditLog {
             let leaves = self.inner.leaves.lock().await;
             usize::try_from(idx).ok().and_then(|i| leaves.get(i)) == Some(&leaf)
         };
-        let decrypts = decrypt_row(&self.inner.keys, &row).is_ok();
+        let decrypts = self.decrypt_row(&row).await.is_ok();
 
         let mut verification = Verification {
             idx,
             leaf_matches,
             decrypts,
+            dek_id: dek::key_id(&row.envelope).ok(),
             seal: None,
             inclusion_path: Vec::new(),
             inclusion_valid: false,

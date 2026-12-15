@@ -225,7 +225,8 @@
       <ul class="crypto">
         <li><span>Tree hash</span><b>SHA-384</b></li>
         <li><span>Seal signature</span><b>ML-DSA-65</b></li>
-        <li><span>Records at rest</span><b>ML-KEM-768 + X25519, AES-256-GCM</b></li>
+        <li><span>Records at rest</span><b>AES-256-GCM, data key per epoch</b></li>
+        <li><span>Data key wrap</span><b>ML-KEM-768 + X25519</b></li>
         <li><span>Outbound TLS</span><b>X25519MLKEM768 first</b></li>
         <li><span>Time anchors</span><b>RFC 3161, Bitcoin</b></li>
       </ul>
@@ -449,7 +450,7 @@ async function select(idx) {
   html += rec.payload ? readingHtml(rec.payload) : `<p class="group bad">The stored ciphertext no longer authenticates, so the reading cannot be decrypted.</p>`;
   html += `<p class="group">Record</p><ul class="checks">
       ${check(v.leaf_matches, "Stored row matches its leaf hash")}
-      ${check(v.decrypts, "Payload decrypts", "ML-KEM + X25519")}
+      ${check(v.decrypts, "Payload decrypts", v.dek_id == null ? "" : `data key ${v.dek_id}`)}
     </ul>`;
   if (v.seal) {
     const s = v.seal;

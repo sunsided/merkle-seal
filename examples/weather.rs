@@ -22,7 +22,7 @@ use merkle_seal::crypto::Keys;
 use merkle_seal::seal::Sealer;
 use merkle_seal::seal::ots::OpenTimestamps;
 use merkle_seal::seal::tsa::Rfc3161;
-use merkle_seal::{AuditLog, Error, http, store};
+use merkle_seal::{AuditLog, DekPolicy, Error, http, store};
 use serde::Deserialize;
 use serde_json::json;
 use tokio_stream::StreamExt as _;
@@ -97,7 +97,12 @@ async fn open_log() -> Result<AuditLog, Error> {
         Arc::new(OpenTimestamps::new(client)),
     ];
 
-    let log = AuditLog::open(pool, keys, sealers).await?;
+    // Short epochs, so the demo shows several data keys within minutes.
+    let policy = DekPolicy {
+        max_records: 40,
+        max_age: Duration::from_secs(600),
+    };
+    let log = AuditLog::open(pool, keys, sealers, policy).await?;
     let audit = log.open_audit();
     tracing::info!(
         records = audit.records,

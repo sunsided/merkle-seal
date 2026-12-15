@@ -7,7 +7,7 @@ OpenTimestamps (Bitcoin) and an RFC 3161 TSA (freetsa.org).
 
 ![Live demo: the Merkle tree as sealed by S3, with the inclusion path of record 57 in blue, the inspector showing the decrypted reading and all checks, and the seal list with signature, TSA and Bitcoin status lamps](docs/screenshot.png)
 
-*The weather demo: record 57 selected. The tree is shown as it was sealed by S3. The blue
+*The weather demo: record 57 selected, encrypted under data key 2. The tree is shown as it was sealed by S3. The blue
 path leads to the signed root, and light-blue nodes are the inclusion proof.*
 
 ## Post-quantum map
@@ -16,7 +16,8 @@ path leads to the signed root, and light-blue nodes are the inclusion proof.*
 |-----------------------------------|--------------------------------------------------------|---------------------------------------------------|
 | Merkle tree                       | SHA-384 (`0x00` leaf / `0x01` node prefix)             | PQ-safe (192-bit preimage vs. Grover)             |
 | Signed tree head per seal         | ML-DSA-65 (FIPS 204)                                   | PQ                                                |
-| Payload encryption at rest        | ML-KEM-768 + X25519 → HKDF-SHA384 → AES-256-GCM        | PQ hybrid                                         |
+| Payload encryption at rest (DEK)  | AES-256-GCM, one data key per epoch                    | PQ-safe (256-bit key vs. Grover)                  |
+| Data key wrapping (KEK)           | ML-KEM-768 + X25519 → HKDF-SHA384 → AES-256-GCM        | PQ hybrid                                         |
 | Outbound HTTPS                    | rustls + aws-lc-rs, `X25519MLKEM768` offered first     | PQ hybrid when the server supports it             |
 | OpenTimestamps anchor             | SHA-256 commitments + Bitcoin PoW                      | hash-based, outside our control                   |
 | RFC 3161 token                    | TSA's RSA signature                                    | **classical**, outside our control; ML-DSA STH covers it |
@@ -57,7 +58,7 @@ erDiagram
         INTEGER idx PK "position in the log, 0-based"
         TEXT created_at "RFC 3339 UTC, ms"
         TEXT kind "record type, e.g. weather"
-        BLOB envelope "encrypted payload (hybrid PQ)"
+        BLOB envelope "DEK id + AES-256-GCM payload"
         BLOB leaf_hash "SHA-384 leaf, display only"
     }
     seals {
@@ -75,6 +76,12 @@ erDiagram
         TEXT attested_time "TSA genTime"
         TEXT detail "serial, Bitcoin block"
     }
+    deks {
+        INTEGER id PK "named in the envelope header"
+        TEXT created_at "RFC 3339 UTC, ms"
+        BLOB wrapped "DEK wrapped by the KEK (ML-KEM-768 + X25519)"
+    }
+    deks ||..o{ records : "encrypts (id in envelope)"
     seals ||--o{ seal_proofs : "anchored by"
     seals }o..o{ records : "covers idx < tree_size"
 ```
@@ -82,49 +89,71 @@ erDiagram
 A seal does not reference records by key. It covers every record with
 `idx < tree_size`, and its root commits to all of them.
 
+Records use envelope encryption with two key levels:
+
+- A **data key (DEK)**, a random AES-256 key, encrypts the records of one epoch. The log
+  starts a new DEK after `DekPolicy::max_records` records, after `max_age`, and at each
+  restart (demo: 40 records or 10 minutes; default: 1024 records or one hour).
+- The **key encryption key (KEK)**, the operator's ML-KEM-768 + X25519 key pair, wraps each
+  DEK. Only the wrapped DEK is stored, in `deks`.
+
+A record names its DEK in the envelope header, not in a foreign key column. So the DEK id is
+inside the leaf hash. The `deks` table is outside the Merkle tree on purpose: if you re-wrap
+the DEKs under a new KEK, no leaf changes and every seal stays valid.
+
 ### What the rows look like
 
 Real rows from the demo database (`sqlite3 weather.db`), truncated:
 
 ```text
-idx  created_at                kind     envelope_len  envelope_hex                       leaf_hash
----  ------------------------  -------  ------------  ---------------------------------  -------------------------
-55   2026-12-15T10:10:28.404Z  weather  1330          01A3D41511FCE7F3182995BD9FF35A59…  4FE54B61C211E70B98E04C0D…
-56   2026-12-15T10:10:28.404Z  weather  1328          01DD60A9B49E033C80C10E27B75191DB…  17D32045923CFB402B50BA09…
-57   2026-12-15T10:10:28.405Z  weather  1330          0151F4F679774B58E7FAFA7D9F3BB63D…  B63E4B193879F7951E5558B9…
-58   2026-12-15T10:10:28.406Z  weather  1333          016E7F774F59453512F7C5B2A414279F…  DCB57845FF7CB2C532541649…
-59   2026-12-15T10:10:28.406Z  weather  1328          012E53556FFDF859FA208959F6669182…  65030B3C19E70630E8B43E5A…
+idx  created_at                kind     envelope_len  envelope_hex                                 leaf_hash
+---  ------------------------  -------  ------------  -------------------------------------------  -------------------------
+38   2026-12-15T10:30:23.964Z  weather  221           020000000000000001518E75D36876C1F60065D8A3…  340102CC6BD0C6A36CB029D1…
+39   2026-12-15T10:30:23.964Z  weather  216           020000000000000001F8EDDFFAD643FF63D533E31C…  81A755FE62E8179537C37D4B…
+40   2026-12-15T10:30:29.968Z  weather  218           020000000000000002F987F56BAE241E64F04264BF…  388BBA17563FE483E46E8837…
+41   2026-12-15T10:30:29.969Z  weather  216           020000000000000002A6B5F2FEF75BB849BA8A573D…  65F4AFA1E7468D628CF371DA…
+42   2026-12-15T10:30:29.969Z  weather  218           020000000000000002CA4912A8C5D549EF0F2B130B…  BFC59E96C4B59F4F0495990F…
+
+id  created_at                wrapped_len  wrapped_hex
+--  ------------------------  -----------  -------------------------
+1   2026-12-15T10:29:42.140Z  1181         01C1B00FDFA50721C986DDD3…
+2   2026-12-15T10:30:29.968Z  1181         01F8FA717A409736DF1EE251…
+3   2026-12-15T10:31:17.964Z  1181         01304CFF2EEF1901FEE723F0…
 
 id  tree_size  root                       created_at                sth_sig_len
 --  ---------  -------------------------  ------------------------  -----------
-1   20         B0747F04E42B0CCE725D25B6…  2026-12-15T10:09:41.369Z  3309
-2   40         CF0F2224D21C303C13C4495E…  2026-12-15T10:10:05.368Z  3309
-3   60         F0FBD782EB6B16102D6B4B49…  2026-12-15T10:10:29.368Z  3309
+1   20         5B1877CD18666227EA961479…  2026-12-15T10:30:00.929Z  3309
+2   40         92C7111F30EAF8C7CEB2FFA6…  2026-12-15T10:30:24.929Z  3309
+3   60         E5D49D2EDE2B61CEF6BD15E5…  2026-12-15T10:30:48.930Z  3309
 
 seal_id  backend  status    proof_len  attested_time             detail
 -------  -------  --------  ---------  ------------------------  --------------------------------
 1        ots      pending   654                                  waiting for Bitcoin confirmation
-1        tsa      complete  4678       2026-12-15T10:09:42.089Z  serial 0acda599
-2        ots      pending   794                                  waiting for Bitcoin confirmation
-2        tsa      complete  4678       2026-12-15T10:10:05.529Z  serial 0acda67f
+1        tsa      complete  4678       2026-12-15T10:30:01.641Z  serial 0acdd183
+2        ots      pending   759                                  waiting for Bitcoin confirmation
+2        tsa      complete  4678       2026-12-15T10:30:25.109Z  serial 0acdd296
 ```
 
-Record 57 decrypts, with the operator key only, to:
+Record 40 is the first record under DEK 2: the envelope header changes from `…01` to `…02`.
+Record 41 decrypts, with the operator KEK only, to:
 
 ```json
-{"city":"London","lat":51.51,"lon":-0.13,
- "current":{"time":"2026-12-15T10:00","interval":900,"temperature_2m":13.2,
-            "relative_humidity_2m":83,"wind_speed_10m":15.8,"weather_code":3}}
+{"city":"Munich","lat":48.14,"lon":11.58,
+ "current":{"time":"2026-12-15T10:30","interval":900,"temperature_2m":7.9,
+            "relative_humidity_2m":72,"wind_speed_10m":7.6,"weather_code":2}}
 ```
 
-Each `envelope` is laid out as follows (the leading `01` is the version byte):
+The byte layouts:
 
 ```text
-version(1) ‖ ML-KEM-768 ciphertext(1088) ‖ ephemeral X25519 key(32) ‖ nonce(12) ‖ AES-256-GCM ciphertext ‖ tag(16)
+envelope = version(1) = 02 ‖ dek_id(u64be) ‖ nonce(12) ‖ AES-256-GCM ciphertext ‖ tag(16)      ~30 B overhead
+wrapped  = version(1) = 01 ‖ ML-KEM-768 ciphertext(1088) ‖ ephemeral X25519 key(32) ‖ nonce(12) ‖ DEK ciphertext(32) ‖ tag(16)
 ```
 
-The AEAD associated data is `idx ‖ created_at ‖ kind`, so an envelope copied to another row
-does not decrypt. The leaf hash covers the stored bytes:
+The record AEAD associated data is `version ‖ dek_id ‖ idx ‖ created_at ‖ kind`, so an
+envelope copied to another row does not decrypt. The DEK wrap is bound to its id, so a
+wrapped key copied to another `deks` row does not unwrap. The leaf hash covers the stored
+bytes:
 
 ```text
 leaf = SHA-384(0x00 ‖ u64be(idx) ‖ lp(created_at) ‖ lp(kind) ‖ lp(envelope))   lp = u32be length ‖ bytes
@@ -190,5 +219,6 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 - Bitcoin attestations are not checked against block headers (use `ots verify`).
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.
-- One `AuditLog` per database (single writer). No key rotation.
-- Fresh KEM per record (~1.2 KB overhead each).
+- One `AuditLog` per database (single writer).
+- No API yet to re-wrap DEKs under a new KEK, or to shred a DEK (crypto-erase one epoch).
+- Databases from before DEK support (envelope v1) do not open; reset them (`task demo:reset`).

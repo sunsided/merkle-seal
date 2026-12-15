@@ -5,10 +5,16 @@ use std::sync::Arc;
 
 use merkle_seal::crypto::Keys;
 use merkle_seal::seal::Sealer;
-use merkle_seal::{AuditLog, store};
+use merkle_seal::{AuditLog, DekPolicy, store};
 use serde_json::json;
 
 use crate::fake::FakeSealer;
+
+/// Rotation policy for the tests: a new data key every 3 records.
+const POLICY: DekPolicy = DekPolicy {
+    max_records: 3,
+    max_age: std::time::Duration::from_secs(3600),
+};
 
 /// Opens a log on `dir/audit.db` with keys in `dir/keys`.
 async fn open(dir: &Path) -> AuditLog {
@@ -18,7 +24,9 @@ async fn open(dir: &Path) -> AuditLog {
     let keys = Keys::load_or_generate(&dir.join("keys")).expect("keys");
     let sealers: Vec<Arc<dyn Sealer>> = vec![Arc::new(FakeSealer)];
 
-    AuditLog::open(pool, keys, sealers).await.expect("open")
+    AuditLog::open(pool, keys, sealers, POLICY)
+        .await
+        .expect("open")
 }
 
 /// Appends `n` records.
@@ -142,6 +150,77 @@ async fn proof_status_flipped_to_failed_is_detected() {
     );
     assert!(joined.contains("no external timestamp"), "{joined}");
     assert!(!log.verify_record(0).await.expect("verify").is_valid());
+}
+
+/// Counts the rows in the `deks` table.
+async fn dek_count(log: &AuditLog) -> i64 {
+    sqlx::query_scalar("SELECT COUNT(*) FROM deks")
+        .fetch_one(log.pool())
+        .await
+        .expect("count")
+}
+
+#[tokio::test]
+async fn data_keys_rotate_per_epoch_and_on_restart() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 7).await;
+    assert_eq!(dek_count(&log).await, 3);
+    drop(log);
+
+    let log = open(dir.path()).await;
+    append(&log, 1).await;
+    assert_eq!(dek_count(&log).await, 4);
+    log.seal_now().await.expect("seal");
+
+    // Three records per key, then a new key after the restart.
+    for (idx, dek_id) in (0..).zip([1, 1, 1, 2, 2, 2, 3, 4]) {
+        let v = log.verify_record(idx).await.expect("verify");
+        assert!(v.is_valid(), "record {idx}");
+        assert_eq!(v.dek_id, Some(dek_id), "record {idx}");
+        assert_eq!(
+            log.decrypt(idx).await.expect("decrypt")["i"],
+            json!(idx % 7)
+        );
+    }
+}
+
+#[tokio::test]
+async fn swapped_wrapped_data_keys_do_not_decrypt() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+
+    sqlx::query(
+        "UPDATE deks SET wrapped = (SELECT wrapped FROM deks d WHERE d.id = 3 - deks.id) \
+         WHERE id IN (1, 2)",
+    )
+    .execute(log.pool())
+    .await
+    .expect("swap");
+
+    assert!(log.decrypt(0).await.is_err());
+    assert!(!log.verify_record(0).await.expect("verify").decrypts);
+}
+
+#[tokio::test]
+async fn database_without_data_keys_does_not_open() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 1).await;
+    sqlx::query("DELETE FROM deks")
+        .execute(log.pool())
+        .await
+        .expect("delete");
+    let pool = log.pool().clone();
+    drop(log);
+
+    let keys = Keys::load_or_generate(&dir.path().join("keys")).expect("keys");
+    let error = AuditLog::open(pool, keys, Vec::new(), POLICY)
+        .await
+        .err()
+        .expect("open must fail");
+    assert!(error.to_string().contains("reset the database"), "{error}");
 }
 
 #[tokio::test]

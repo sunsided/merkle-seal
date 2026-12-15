@@ -151,8 +151,10 @@ pub struct Verification {
     pub idx: u64,
     /// The re-hashed database row equals the leaf hash that the log holds in memory.
     pub leaf_matches: bool,
-    /// The envelope decrypts with the operator key.
+    /// The envelope decrypts with its data key, unwrapped by the operator KEK.
     pub decrypts: bool,
+    /// Id of the data key that the envelope header names, when the header parses.
+    pub dek_id: Option<u64>,
     /// Checks of the first seal that covers the record, when one exists.
     pub seal: Option<SealCheck>,
     /// Inclusion proof against the sealed root, leaf level first, as hex.

@@ -20,7 +20,7 @@ pub struct RecordRow {
     pub created_at: String,
     /// Record type, for example `"weather"`.
     pub kind: String,
-    /// Encrypted payload, see [`crate::crypto::envelope`].
+    /// Encrypted payload, see [`crate::crypto::dek`].
     pub envelope: Vec<u8>,
     /// Leaf hash at insert time. For display only; never trusted.
     pub leaf_hash: Vec<u8>,
@@ -219,6 +219,40 @@ pub(crate) async fn proofs(pool: &SqlitePool, only_pending: bool) -> Result<Vec<
             })
         })
         .collect()
+}
+
+/// Inserts a KEK-wrapped data key.
+pub(crate) async fn insert_dek(
+    pool: &SqlitePool,
+    id: u64,
+    created_at: &str,
+    wrapped: &[u8],
+) -> Result<()> {
+    sqlx::query("INSERT INTO deks (id, created_at, wrapped) VALUES (?, ?, ?)")
+        .bind(to_i64(id)?)
+        .bind(created_at)
+        .bind(wrapped)
+        .execute(pool)
+        .await?;
+
+    Ok(())
+}
+
+/// Loads the KEK-wrapped data key `id`.
+pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar("SELECT wrapped FROM deks WHERE id = ?")
+        .bind(to_i64(id)?)
+        .fetch_optional(pool)
+        .await?)
+}
+
+/// Returns the highest data key id, or `None` when no key exists.
+pub(crate) async fn max_dek_id(pool: &SqlitePool) -> Result<Option<u64>> {
+    let id: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM deks")
+        .fetch_one(pool)
+        .await?;
+
+    id.map(to_u64).transpose()
 }
 
 /// Converts a log position to the SQLite integer type.
