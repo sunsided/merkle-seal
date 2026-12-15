@@ -509,7 +509,8 @@ async function logReading(ev) {
   try {
     const rec = await fetch(`/api/record/${ev.idx}`).then((r) => r.json());
     const c = rec.payload?.current;
-    logEvent(c ? `#${ev.idx} ${esc(rec.payload.city)} ${esc(c.temperature_2m)} °C` : `#${ev.idx} appended`);
+    if (ev.kind === "dek-erased") logEvent(`#${ev.idx} data key ${esc(rec.payload?.dek_id)} crypto-erased`);
+    else logEvent(c ? `#${ev.idx} ${esc(rec.payload.city)} ${esc(c.temperature_2m)} °C` : `#${ev.idx} appended`);
   } catch {
     logEvent(`#${ev.idx} appended`);
   }

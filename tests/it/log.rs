@@ -330,6 +330,29 @@ async fn crypto_erased_epoch_is_unreadable_but_not_tampered() {
 }
 
 #[tokio::test]
+async fn signed_erasure_survives_a_kek_rotation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+    log.seal_now().await.expect("seal");
+    assert!(log.erase_dek(1).await.expect("erase"));
+    drop(log);
+
+    let old = Keys::load(&dir.path().join("keys")).expect("keys");
+    let new = old.with_new_kek().expect("new kek");
+    let rotation = keyring::rotate_kek(&pool(dir.path()).await, &old, &new)
+        .await
+        .expect("rotate");
+    assert_eq!((rotation.rewrapped, rotation.erased), (1, 1));
+
+    let log = open_with(dir.path(), new).await;
+    assert_eq!(log.open_audit().problems, Vec::<String>::new());
+    let v = log.verify_record(0).await.expect("verify");
+    assert!(v.dek_erased && v.is_valid());
+    assert!(log.decrypt(3).await.is_ok());
+}
+
+#[tokio::test]
 async fn unsigned_erasure_mark_counts_as_tampering() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log = open(dir.path()).await;

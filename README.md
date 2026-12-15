@@ -91,6 +91,7 @@ erDiagram
         BLOB wrapped "DEK wrapped by the KEK; empty once erased"
         BLOB kek_id "SHA-384 id of the wrapping KEK"
         TEXT erased_at "set by crypto-erasure"
+        BLOB erase_sig "ML-DSA-65 over the erasure"
     }
     deks ||..o{ records : "encrypts (id in envelope)"
     seals ||--o{ seal_proofs : "anchored by"
@@ -228,7 +229,8 @@ In the live demo, the inspector has a **Crypto-erase data key N** button
 1. Under the append lock, the log stops using the key. If it is the active DEK, the next
    append starts a new one.
 2. `deks.wrapped` is cleared, and `erased_at` is set together with `erase_sig`, the operator's
-   **ML-DSA-65 signature** over `(dek id, erased_at)`. The database runs with
+   **ML-DSA-65 signature** over the DEK id, the DEK's `created_at`, its `kek_id` and the
+   erasure time. A signature from another log or for another key does not fit. The database runs with
    `PRAGMA secure_delete = ON` and then truncates its WAL. The log checks the checkpoint
    result: if a reader blocks it, `erase_dek` returns an error and you run it again.
 3. The log appends a `dek-erased` record, so the next seal timestamps the erasure.

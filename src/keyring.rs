@@ -98,7 +98,7 @@ pub async fn rotate_kek(pool: &SqlitePool, old: &Keys, new: &Keys) -> Result<Rot
 /// Returns true when `key` carries a valid, operator-signed crypto-erasure.
 ///
 /// The wrapped key must be empty, and the ML-DSA-65 signature over
-/// `(id, erased_at)` must verify. Anything else that claims an erasure is
+/// [`sth::Erasure`] (id, the key's `created_at`, `kek_id`, `erased_at`) must verify. Anything else that claims an erasure is
 /// a change by someone without the signing key.
 pub(crate) fn is_signed_erasure(keys: &Keys, key: &DekRow) -> bool {
     match (&key.erased_at, &key.erase_sig) {

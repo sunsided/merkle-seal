@@ -73,14 +73,12 @@ fn changed_tsa_token_parts_fail_verification() {
 }
 
 #[test]
-fn tsa_token_needs_the_pinned_root() {
+fn malformed_trust_anchor_fails_closed() {
+    // A wrong but well-formed root is covered by `token_root_is_not_a_trust_anchor` in the crate.
     let tsa = Rfc3161::new(http::client().expect("client"))
         .with_trust_anchor(merkle_seal::seal::tsa::FREETSA_ROOT[..100].to_vec());
-    assert!(binding_error(&tsa, TSR).contains("root"));
 
-    let other = Rfc3161::new(http::client().expect("client"))
-        .with_trust_anchor(include_bytes!("../../src/seal/tsa/freetsa-root.der").to_vec());
-    assert!(other.check_binding(&root(), TSR).is_ok());
+    assert!(binding_error(&tsa, TSR).contains("root"));
 }
 
 #[test]
