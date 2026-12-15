@@ -513,6 +513,7 @@ async function loadState() {
 function upsertSeal(seal) {
   const i = state.seals.findIndex((s) => s.id === seal.id);
   if (i >= 0) state.seals[i] = seal; else state.seals.push(seal);
+  state.seals.sort((a, b) => a.tree_size - b.tree_size);
 }
 
 async function logReading(ev) {
@@ -538,8 +539,10 @@ function connect() {
       if (state.view == null) render(); else renderTitleBlock();
     } else if (ev.type === "sealed" || ev.type === "seal_updated") {
       upsertSeal(ev);
-      state.root = ev.root;
-      logEvent(ev.type === "sealed" ? `S${ev.id} sealed records 0 to ${ev.tree_size - 1}` : `S${ev.id} confirmed on Bitcoin`, "seal-ev");
+      // Proofs of an older seal can change later; only the newest seal moves the root.
+      if (state.seals.at(-1).id === ev.id) state.root = ev.root;
+      const onBitcoin = ev.proofs.some((p) => p.backend === "ots" && p.status === "complete");
+      logEvent(ev.type === "sealed" ? `S${ev.id} sealed records 0 to ${ev.tree_size - 1}` : onBitcoin ? `S${ev.id} confirmed on Bitcoin` : `S${ev.id} proofs updated`, "seal-ev");
       renderSeals();
       render();
     } else if (ev.type === "tamper_detected") {

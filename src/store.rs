@@ -201,6 +201,30 @@ pub(crate) async fn created_at_regressions(pool: &SqlitePool, limit: u64) -> Res
     rows.into_iter().map(to_u64).collect()
 }
 
+/// Returns numbers that change whenever a seal or a proof is added or changes.
+///
+/// A seal watcher compares them before it loads all seals.
+/// shortcut: scans `seal_proofs` on each call, fine to ~10^5 proofs; add a change counter beyond.
+pub(crate) async fn seal_fingerprint(pool: &SqlitePool) -> Result<[i64; 5]> {
+    let row = sqlx::query(
+        "SELECT (SELECT COUNT(*) FROM seals) AS seals, COUNT(*) AS proofs,
+                COALESCE(SUM(status = 'complete'), 0) AS complete,
+                COALESCE(SUM(status = 'failed'), 0) AS failed,
+                COALESCE(SUM(length(proof) + length(COALESCE(detail, ''))), 0) AS bytes
+         FROM seal_proofs",
+    )
+    .fetch_one(pool)
+    .await?;
+
+    Ok([
+        row.try_get("seals")?,
+        row.try_get("proofs")?,
+        row.try_get("complete")?,
+        row.try_get("failed")?,
+        row.try_get("bytes")?,
+    ])
+}
+
 /// Loads one record.
 pub(crate) async fn record(pool: &SqlitePool, idx: u64) -> Result<Option<RecordRow>> {
     sqlx::query(

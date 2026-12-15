@@ -53,7 +53,7 @@ impl SealInfo {
 }
 
 /// State of one external proof.
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ProofInfo {
     /// Backend name, for example `"ots"`.
     pub backend: String,

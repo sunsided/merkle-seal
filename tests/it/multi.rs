@@ -480,3 +480,37 @@ async fn copied_row_of_an_erased_key_needs_a_real_newer_record() {
         "nothing added"
     );
 }
+
+#[tokio::test]
+async fn seals_of_another_instance_reach_the_event_stream_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    let mut a_events = a.subscribe();
+    let mut b_events = b.subscribe();
+    append(&a, "a", 2).await;
+    a.seal_now().await.expect("seal").expect("new seal");
+
+    b.report_seal_changes().await.expect("report");
+    a.report_seal_changes().await.expect("report");
+
+    let sealed = |rx: &mut tokio::sync::broadcast::Receiver<merkle_seal::log::Event>| {
+        let mut ids = Vec::new();
+        while let Ok(event) = rx.try_recv() {
+            if let merkle_seal::log::Event::Sealed(info) = event {
+                ids.push((info.tree_size, info.proofs.len()));
+            }
+        }
+        ids
+    };
+    assert_eq!(
+        sealed(&mut b_events),
+        vec![(2, 1)],
+        "b sees a's seal with its proof"
+    );
+    assert_eq!(
+        sealed(&mut a_events),
+        vec![(2, 1)],
+        "a reports its own seal once"
+    );
+}

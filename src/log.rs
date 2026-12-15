@@ -171,6 +171,15 @@ struct ChainMark {
     last_created_at: String,
 }
 
+/// The seals and proofs that this instance last reported as events.
+#[derive(Default)]
+struct SealsSeen {
+    /// [`store::seal_fingerprint`] at the last report, or `None` before the first.
+    fingerprint: Option<[i64; 5]>,
+    /// Proofs of each reported seal, by seal id.
+    proofs: std::collections::HashMap<i64, Vec<ProofInfo>>,
+}
+
 /// An unwrapped DEK that this instance used last, so appends do not unwrap it every time.
 struct CachedDek {
     /// The key. Its id is [`Dek::id`].
@@ -202,6 +211,8 @@ struct Inner {
     dek: std::sync::Mutex<Option<CachedDek>>,
     /// Event channel.
     events: broadcast::Sender<Event>,
+    /// The seals as last reported on the event channel, see [`AuditLog::report_seal_changes`].
+    seals_seen: Mutex<SealsSeen>,
     /// Result of the audit that ran in [`AuditLog::open`].
     open_audit: AuditReport,
 }
@@ -259,10 +270,13 @@ impl AuditLog {
                 policy,
                 dek: std::sync::Mutex::new(None),
                 events,
+                seals_seen: Mutex::new(SealsSeen::default()),
                 open_audit: AuditReport::default(),
             }),
         };
 
+        // Nobody listens yet: this only records the seals that exist.
+        log.report_seal_changes().await?;
         log.refresh_sealers().await;
         let report = log.audit().await?;
         Arc::get_mut(&mut log.inner)
@@ -911,10 +925,9 @@ impl AuditLog {
             store::upsert_proof(&self.inner.pool, seal_id, sealer.name(), &attestation).await?;
         }
 
-        let info = self.seal_info(seal_id).await?;
-        self.emit(Event::Sealed(info.clone()));
+        self.report_seal_changes().await?;
 
-        Ok(Some(info))
+        Ok(Some(self.seal_info(seal_id).await?))
     }
 
     /// Checks the largest stored seal and returns its tree size and time.
@@ -1003,7 +1016,7 @@ impl AuditLog {
 
                 let attestation = run_sealer(sealer.as_ref(), &root).await;
                 store::fill_proof(&self.inner.pool, seal.id, sealer.name(), &attestation).await?;
-                self.emit(Event::SealUpdated(self.seal_info(seal.id).await?));
+                self.report_seal_changes().await?;
                 sent += 1;
             }
         }
@@ -1047,7 +1060,7 @@ impl AuditLog {
                 Ok(Some(attestation)) => {
                     store::upsert_proof(&self.inner.pool, row.seal_id, &row.backend, &attestation)
                         .await?;
-                    self.emit(Event::SealUpdated(self.seal_info(row.seal_id).await?));
+                    self.report_seal_changes().await?;
                     upgraded += 1;
                 }
                 Ok(None) => {}
@@ -1134,6 +1147,40 @@ impl AuditLog {
             .map(|p| p.proof))
     }
 
+    /// Sends `sealed` and `seal_updated` events for every seal or proof that changed since the last call.
+    ///
+    /// The events come from the database, so they also cover seals and
+    /// proofs that other instances wrote. Every seal event goes through
+    /// here, so no event comes twice. [`AuditLog::spawn_sealer`] calls it
+    /// every second; a cheap query first checks whether anything changed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] when the database fails.
+    pub async fn report_seal_changes(&self) -> Result<()> {
+        let mut seen = self.inner.seals_seen.lock().await;
+        // Read the fingerprint first: a change during the load then shows up on the next call.
+        let fingerprint = store::seal_fingerprint(&self.inner.pool).await?;
+
+        if seen.fingerprint == Some(fingerprint) {
+            return Ok(());
+        }
+
+        for info in self.seal_infos().await? {
+            match seen.proofs.get(&info.id) {
+                Some(proofs) if *proofs == info.proofs => {}
+                Some(_) => self.emit(Event::SealUpdated(info.clone())),
+                None => self.emit(Event::Sealed(info.clone())),
+            }
+
+            seen.proofs.insert(info.id, info.proofs);
+        }
+
+        seen.fingerprint = Some(fingerprint);
+
+        Ok(())
+    }
+
     /// Loads the view of one seal.
     async fn seal_info(&self, seal_id: i64) -> Result<SealInfo> {
         self.seal_infos()
@@ -1166,6 +1213,11 @@ impl AuditLog {
 
             loop {
                 tick.tick().await;
+
+                // Seals and proofs of other instances reach the event channel here.
+                if let Err(e) = log.report_seal_changes().await {
+                    tracing::warn!(error = %e, "could not read seal changes");
+                }
 
                 match log.seal_due(every_n, every_t, started).await {
                     Ok(true) => {}
