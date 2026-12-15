@@ -54,10 +54,13 @@ seal rows survive**. Someone with write access to the database can also delete s
 or truncate the log back to an older seal and append different records. The database alone
 cannot reveal that. Keep the latest signed tree head (`root.bin` + `sth.sig`, or just the
 signed size) outside the database — e.g. publish it, or let auditors pull it — and compare.
-Records appended after the last seal are only protected once sealed.
+Records appended after the last seal are only protected once sealed. Rows that someone writes
+straight into the database before the next seal look like the records of another instance,
+and the next seal covers them; the log cannot tell them apart without a per-record writer
+signature.
 
-After a deleted record and a restart, `append` fails (index collision on the primary key):
-the log fails closed until an operator repairs it.
+After a deleted record and a restart, `append` and `seal_now` fail (the record indexes have a
+gap): the log fails closed until an operator repairs it.
 
 ## Data model
 
@@ -105,8 +108,9 @@ A seal does not reference records by key. It covers every record with
 Records use envelope encryption with two key levels:
 
 - A **data key (DEK)**, a random AES-256 key, encrypts the records of one epoch. The log
-  starts a new DEK after `DekPolicy::max_records` records, after `max_age`, and at each
-  restart (demo: 40 records or 10 minutes; default: 1024 records or one hour).
+  starts a new DEK after `DekPolicy::max_records` records or after `max_age`, whichever comes
+  first (demo: 40 records or 10 minutes; default: 1024 records or one hour). A restart
+  continues the current DEK; all instances share it.
 - The **key encryption key (KEK)**, the operator's ML-KEM-768 + X25519 key pair, wraps each
   DEK. Only the wrapped DEK is stored, in `deks`.
 
@@ -307,16 +311,28 @@ service. The database decides the order of records, not a process:
 - **One seal per size.** A seal is stored only when the tree grew past the largest stored seal.
   The sealer loop takes its timing from the last stored seal, so N instances do not seal N times
   as often. The external timestamp calls run after the commit, outside the lock.
-- **Time never goes back.** `created_at` is `max(now, previous record)`, so clock differences
-  between hosts cannot make the log run backwards. The audit reports any record whose
-  `created_at` is earlier than its predecessor's (for example a row written past the library).
-  Event times inside the payload are data: the log keeps them intact but cannot make them true.
+- **Time never goes back.** `created_at` is `max(now, previous record)`, so small clock
+  differences between hosts cannot make the log run backwards. When the previous record is
+  more than 60 s ahead of the local clock, the write fails instead: one host with a fast
+  clock, or one forged row, must not fix the time of all later records. Keep the clocks in
+  sync (NTP). The audit reports any record whose `created_at` is earlier than its
+  predecessor's. Event times inside the payload are data: the log keeps them intact but
+  cannot make them true.
+- **Seals are checked before they count.** The largest seal decides whether a new seal is
+  due, so its signature must verify with the local key and it must not cover more records
+  than exist. Otherwise sealing fails with an error, not in silence.
+- **Lost submissions come back.** When an instance stops after it stored a seal but before
+  the timestamp services answered, the seal has no proofs. `upgrade_pending` (on any
+  instance) sends seals without proofs, or with failed ones, again once they are 10 minutes
+  old; `resubmit_unproven` does it on demand. A new proof never replaces a stored one.
 
 What every instance needs:
 
 - **The same keys directory**: the ML-DSA signing key (all seals verify with one public key) and
   the KEK (every instance unwraps the shared DEKs). Create it once before the instances start;
-  two instances that start without keys would each generate their own.
+  two instances that start without keys would each generate their own. An instance with other
+  keys cannot write: its appends fail on the KEK of the newest data key, its seals on the
+  signature of the last seal.
 - **All instances stopped for `keyctl rotate-kek`**, which swaps the key files.
 
 With SQLite, "several instances" means several processes on one host. For several servers, put

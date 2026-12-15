@@ -251,18 +251,16 @@ pub(crate) async fn insert_seal(
     Ok(id)
 }
 
-/// Returns the tree size and creation time of the largest seal, or `None` without seals.
-pub(crate) async fn last_seal(db: impl SqliteExecutor<'_>) -> Result<Option<(u64, String)>> {
-    sqlx::query("SELECT tree_size, created_at FROM seals ORDER BY tree_size DESC LIMIT 1")
-        .fetch_optional(db)
-        .await?
-        .map(|row| {
-            Ok((
-                to_u64(row.try_get("tree_size")?)?,
-                row.try_get("created_at")?,
-            ))
-        })
-        .transpose()
+/// Loads the seal with the largest tree size, or `None` without seals.
+pub(crate) async fn last_seal(db: impl SqliteExecutor<'_>) -> Result<Option<SealRow>> {
+    sqlx::query(
+        "SELECT id, tree_size, root, created_at, sth_sig FROM seals ORDER BY tree_size DESC, id LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await?
+    .as_ref()
+    .map(seal_from_row)
+    .transpose()
 }
 
 /// Loads all signed tree heads, ordered by tree size.
@@ -271,16 +269,58 @@ pub(crate) async fn seals(pool: &SqlitePool) -> Result<Vec<SealRow>> {
         .fetch_all(pool)
         .await?
         .iter()
-        .map(|row| {
-            Ok(SealRow {
-                id: row.try_get("id")?,
-                tree_size: to_u64(row.try_get("tree_size")?)?,
-                root: row.try_get("root")?,
-                created_at: row.try_get("created_at")?,
-                sth_sig: row.try_get("sth_sig")?,
-            })
-        })
+        .map(seal_from_row)
         .collect()
+}
+
+/// Converts one `seals` row.
+fn seal_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<SealRow> {
+    Ok(SealRow {
+        id: row.try_get("id")?,
+        tree_size: to_u64(row.try_get("tree_size")?)?,
+        root: row.try_get("root")?,
+        created_at: row.try_get("created_at")?,
+        sth_sig: row.try_get("sth_sig")?,
+    })
+}
+
+/// Stores the proof of `backend` for seal `seal_id` when it has none, or only a failed one.
+///
+/// A resubmission uses it, so it never replaces a proof that another
+/// instance stored in the meantime.
+pub(crate) async fn fill_proof(
+    pool: &SqlitePool,
+    seal_id: i64,
+    backend: &str,
+    attestation: &Attestation,
+) -> Result<()> {
+    sqlx::query(
+        "INSERT INTO seal_proofs (seal_id, backend, status, proof, attested_time, detail)
+         VALUES (?, ?, ?, ?, ?, ?)
+         ON CONFLICT (seal_id, backend) DO UPDATE SET
+           status = excluded.status, proof = excluded.proof,
+           attested_time = excluded.attested_time, detail = excluded.detail
+         WHERE seal_proofs.status = 'failed'",
+    )
+    .bind(seal_id)
+    .bind(backend)
+    .bind(attestation.status.as_str())
+    .bind(&attestation.proof)
+    .bind(&attestation.attested_time)
+    .bind(&attestation.detail)
+    .execute(pool)
+    .await?;
+
+    Ok(())
+}
+
+/// Returns the KEK id of the newest data key that is not erased, or `None` without such a key.
+pub(crate) async fn latest_live_kek_id(db: impl SqliteExecutor<'_>) -> Result<Option<Vec<u8>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT kek_id FROM deks WHERE erased_at IS NULL ORDER BY id DESC LIMIT 1",
+    )
+    .fetch_optional(db)
+    .await?)
 }
 
 /// Inserts or replaces the proof of `backend` for seal `seal_id`.

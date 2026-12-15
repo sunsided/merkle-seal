@@ -23,7 +23,12 @@ const PER_INSTANCE: u64 = 20;
 
 /// Opens an instance on `dir/audit.db` with its own pool and the shared keys in `dir/keys`.
 async fn instance(dir: &Path) -> AuditLog {
-    let keys = Keys::load_or_generate(&dir.join("keys")).expect("keys");
+    instance_with_keys(dir, &dir.join("keys")).await
+}
+
+/// Opens an instance on `dir/audit.db` with the keys in `keys`.
+async fn instance_with_keys(dir: &Path, keys: &Path) -> AuditLog {
+    let keys = Keys::load_or_generate(keys).expect("keys");
     let pool = store::connect(&format!("sqlite://{}", dir.join("audit.db").display()))
         .await
         .expect("database");
@@ -165,5 +170,144 @@ async fn backdated_created_at_is_reported() {
     assert!(
         problems.contains("record 2: created_at is earlier than in record 1"),
         "{problems}"
+    );
+}
+
+#[tokio::test]
+async fn rolled_back_key_is_never_used() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    append(&a, "a", 3).await;
+
+    // a's 4th append creates key 2, then its insert fails and the transaction rolls back.
+    let trigger = "CREATE TRIGGER fail_once BEFORE INSERT ON records WHEN NEW.idx = 3 \
+                   BEGIN SELECT RAISE(ABORT, 'test'); END";
+    sqlx::query(trigger)
+        .execute(a.pool())
+        .await
+        .expect("trigger");
+    assert!(a.append("test", &json!({ "by": "a" })).await.is_err());
+    sqlx::query("DROP TRIGGER fail_once")
+        .execute(a.pool())
+        .await
+        .expect("drop");
+
+    // b stores its own key 2; a must use that one, not the key it made and lost.
+    append(&b, "b", 1).await;
+    append(&a, "a", 1).await;
+
+    for idx in 3..5 {
+        assert!(a.decrypt(idx).await.is_ok(), "record {idx}");
+    }
+    assert_eq!(
+        a.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn instance_with_other_keys_cannot_write() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+    a.seal_now().await.expect("seal");
+
+    let stranger = instance_with_keys(dir.path(), &dir.path().join("other-keys")).await;
+    assert!(
+        stranger
+            .append("test", &json!({ "by": "stranger" }))
+            .await
+            .is_err()
+    );
+    append(&a, "a", 1).await;
+    assert!(stranger.seal_now().await.is_err());
+
+    assert_eq!(
+        a.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+}
+
+#[tokio::test]
+async fn forged_seal_row_does_not_stop_sealing_in_silence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+
+    sqlx::query(
+        "INSERT INTO seals (tree_size, root, created_at, sth_sig) \
+         VALUES (1000, zeroblob(48), '2026-01-01T00:00:00.000Z', X'00')",
+    )
+    .execute(a.pool())
+    .await
+    .expect("forge");
+
+    assert!(a.seal_now().await.is_err());
+}
+
+#[tokio::test]
+async fn record_from_the_future_blocks_writes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+
+    sqlx::query("UPDATE records SET created_at = '2999-01-01T00:00:00.000Z' WHERE idx = 1")
+        .execute(a.pool())
+        .await
+        .expect("tamper");
+
+    let b = instance(dir.path()).await;
+    let err = b.append("test", &json!({})).await.expect_err("future time");
+    assert!(err.to_string().contains("check the clocks"), "{err}");
+}
+
+#[tokio::test]
+async fn deleted_record_makes_writes_fail_after_reopen() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 4).await;
+
+    sqlx::query("DELETE FROM records WHERE idx = 1")
+        .execute(a.pool())
+        .await
+        .expect("tamper");
+
+    let b = instance(dir.path()).await;
+    assert!(b.append("test", &json!({})).await.is_err());
+    assert!(b.seal_now().await.is_err());
+}
+
+#[tokio::test]
+async fn seal_without_proofs_is_sent_again() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 2).await;
+    a.seal_now().await.expect("seal").expect("new seal");
+
+    // As if the instance stopped between the commit and the service calls.
+    sqlx::query("DELETE FROM seal_proofs")
+        .execute(a.pool())
+        .await
+        .expect("delete");
+    assert_ne!(
+        a.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+
+    let sent = a
+        .resubmit_unproven(std::time::Duration::ZERO)
+        .await
+        .expect("resubmit");
+    assert_eq!(sent, 1);
+    assert_eq!(
+        a.audit().await.expect("audit").problems,
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        a.resubmit_unproven(std::time::Duration::ZERO)
+            .await
+            .expect("again"),
+        0
     );
 }

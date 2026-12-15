@@ -59,6 +59,22 @@ pub use types::{
 /// Capacity of the event channel. Slow subscribers miss older events.
 const EVENT_CAPACITY: usize = 1024;
 
+/// Age after which a seal without proofs is sent to the timestamp services again.
+///
+/// It is longer than the HTTP timeout of all service calls of one seal, so
+/// a resubmission does not race the instance that still submits.
+const RESUBMIT_AFTER: Duration = Duration::from_secs(600);
+
+/// Most seal submissions that one call of [`AuditLog::resubmit_unproven`] makes.
+pub const RESUBMIT_LIMIT: usize = 8;
+
+/// How far the last record may be ahead of the clock of this instance.
+///
+/// Within this lag, a new record takes the time of the last record. Above
+/// it, writes fail: the clocks of the instances differ too much, or a row
+/// with a time in the future was written past the library.
+const MAX_CLOCK_LAG: Duration = Duration::from_secs(60);
+
 /// Largest serialized payload of one record, in bytes.
 pub const MAX_PAYLOAD_LEN: usize = 1024 * 1024;
 
@@ -126,6 +142,29 @@ impl Chain {
 struct CachedDek {
     /// The key. Its id is [`Dek::id`].
     dek: Dek,
+    /// The wrapped key as stored. A cache hit needs the same id and the same bytes.
+    wrapped: Vec<u8>,
+}
+
+/// The DEK that one append uses.
+enum ChosenDek {
+    /// A stored key that may encrypt one more record.
+    Stored(store::DekRow),
+    /// A new key, stored in the transaction of the append.
+    ///
+    /// It goes into the cache only after the commit: after a rollback,
+    /// another instance can store a different key with the same id.
+    New(CachedDek),
+}
+
+impl ChosenDek {
+    /// Returns the key id.
+    fn id(&self) -> u64 {
+        match self {
+            Self::Stored(row) => row.id,
+            Self::New(key) => key.dek.id(),
+        }
+    }
 }
 
 /// Handle to the audit log. Clones share the same log.
@@ -196,14 +235,7 @@ impl AuditLog {
         store::fill_missing_kek_ids(&pool, &keys.public().kek_id()).await?;
         fill_record_dek_ids(&pool, &rows).await?;
 
-        let mut chain = Chain {
-            leaves: Vec::with_capacity(rows.len()),
-            max_header_dek: max_dek_id.unwrap_or(0),
-            last_created_at: String::new(),
-        };
-        for row in &rows {
-            chain.push(row, leaf_of(row));
-        }
+        let chain = chain_of(&rows, max_dek_id);
         let (events, _) = broadcast::channel(EVENT_CAPACITY);
 
         let mut log = Self {
@@ -296,16 +328,10 @@ impl AuditLog {
         let caught_up = sync(&mut *tx, &mut chain).await?;
 
         let idx = chain.len();
-        let created_at = not_before(now_rfc3339(), &chain.last_created_at);
-        let dek_id = self.dek_for_append(&mut tx, &chain, &created_at).await?;
-        let envelope = self
-            .encrypt_with(
-                dek_id,
-                &mut tx,
-                &record_aad(idx, &created_at, kind),
-                &plaintext,
-            )
-            .await?;
+        let created_at = not_before(now_rfc3339(), &chain.last_created_at)?;
+        let dek = self.dek_for_append(&mut tx, &chain, &created_at).await?;
+        let dek_id = dek.id();
+        let envelope = self.encrypt(&dek, &record_aad(idx, &created_at, kind), &plaintext)?;
 
         let mut row = RecordRow {
             idx,
@@ -321,6 +347,11 @@ impl AuditLog {
         store::insert_record(&mut *tx, &row).await?;
         tx.commit().await?;
         chain.push(&row, leaf);
+
+        if let ChosenDek::New(key) = dek {
+            *self.dek_cache() = Some(key);
+        }
+
         drop(chain);
 
         for record in caught_up {
@@ -333,17 +364,34 @@ impl AuditLog {
         Ok(record)
     }
 
-    /// Returns the id of the DEK for the next record, and starts a new DEK when the policy says so.
+    /// Returns the DEK for the next record, and starts a new DEK when the policy says so.
     ///
     /// The caller holds the database write lock, so all instances share one
     /// key per epoch and epochs stay contiguous. A new DEK is stored in the
     /// same transaction as the first record that uses it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the newest live key is wrapped by
+    /// another KEK: this instance then has other keys than the log.
     async fn dek_for_append(
         &self,
         tx: &mut sqlx::SqliteConnection,
         chain: &Chain,
         now: &str,
-    ) -> Result<u64> {
+    ) -> Result<ChosenDek> {
+        let own_kek = self.inner.keys.public().kek_id();
+
+        if store::latest_live_kek_id(&mut *tx)
+            .await?
+            .is_some_and(|kek| kek != own_kek)
+        {
+            return Err(Error::Format(
+                "the newest data key is wrapped by another KEK: this instance has other keys than the log"
+                    .into(),
+            ));
+        }
+
         let max_id = store::max_dek_id(&mut *tx).await?;
         let latest = match max_id {
             Some(id) => store::dek(&mut *tx, id).await?,
@@ -353,7 +401,7 @@ impl AuditLog {
         if let Some(key) = latest
             && self.dek_is_usable(tx, &key, now).await?
         {
-            return Ok(key.id);
+            return Ok(ChosenDek::Stored(key));
         }
 
         // Record headers count too: a deleted `deks` row must not hand its id to a new key.
@@ -363,12 +411,10 @@ impl AuditLog {
             .checked_add(1)
             .ok_or_else(|| Error::Format("DEK ids exhausted".into()))?;
         let (dek, wrapped) = Dek::generate(id, self.inner.keys.public())?;
-        let kek_id = self.inner.keys.public().kek_id();
-        store::insert_dek(&mut *tx, id, now, &wrapped, &kek_id).await?;
-        *self.dek_cache() = Some(CachedDek { dek });
+        store::insert_dek(&mut *tx, id, now, &wrapped, &own_kek).await?;
         tracing::info!(dek_id = id, "started a new data key");
 
-        Ok(id)
+        Ok(ChosenDek::New(CachedDek { dek, wrapped }))
     }
 
     /// Returns true when `key` may encrypt one more record under the policy.
@@ -380,33 +426,33 @@ impl AuditLog {
     ) -> Result<bool> {
         let policy = self.inner.policy;
         let fresh = key.erased_at.is_none()
-            && key.kek_id == self.inner.keys.public().kek_id()
             && age(&key.created_at, now).is_some_and(|age| age < policy.max_age);
 
         Ok(fresh && store::records_of_dek(&mut *tx, key.id).await? < policy.max_records)
     }
 
-    /// Encrypts one payload with DEK `id`, from the cache or unwrapped from the database.
-    async fn encrypt_with(
-        &self,
-        id: u64,
-        tx: &mut sqlx::SqliteConnection,
-        aad: &[u8],
-        plaintext: &[u8],
-    ) -> Result<Vec<u8>> {
-        let cached = self.dek_cache().as_ref().is_some_and(|c| c.dek.id() == id);
+    /// Encrypts one payload with the chosen DEK. A stored key comes from the cache, or is unwrapped.
+    fn encrypt(&self, dek: &ChosenDek, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+        let row = match dek {
+            ChosenDek::New(key) => return key.dek.encrypt(aad, plaintext),
+            ChosenDek::Stored(row) => row,
+        };
+        let mut cache = self.dek_cache();
+        let hit = cache
+            .as_ref()
+            .is_some_and(|c| c.dek.id() == row.id && c.wrapped == row.wrapped);
 
-        if !cached {
-            let stored = store::dek(&mut *tx, id)
-                .await?
-                .ok_or_else(|| Error::Format(format!("data key {id} is missing")))?;
-            let dek = Dek::unwrap(id, &self.inner.keys, &stored.wrapped)?;
-            *self.dek_cache() = Some(CachedDek { dek });
+        if !hit {
+            let dek = Dek::unwrap(row.id, &self.inner.keys, &row.wrapped)?;
+            *cache = Some(CachedDek {
+                dek,
+                wrapped: row.wrapped.clone(),
+            });
         }
 
-        self.dek_cache()
+        cache
             .as_ref()
-            .expect("cache holds key id: set above")
+            .expect("cache holds the key: set above on a miss")
             .dek
             .encrypt(aad, plaintext)
     }
@@ -575,11 +621,11 @@ impl AuditLog {
     pub async fn seal_now(&self) -> Result<Option<SealInfo>> {
         let mut chain = self.inner.chain.lock().await;
         let mut tx = store::begin_write(&self.inner.pool).await?;
-        let sealed = store::last_seal(&mut *tx)
-            .await?
-            .map_or(0, |(size, _)| size);
+        // Read the last seal before the catch-up, so a valid seal never covers more than the chain.
+        let last = store::last_seal(&mut *tx).await?;
         let caught_up = sync(&mut *tx, &mut chain).await?;
         let size = chain.len();
+        let sealed = self.check_last_seal(last, size)?.map_or(0, |(s, _)| s);
 
         for record in caught_up {
             self.emit(Event::Appended(record));
@@ -591,7 +637,7 @@ impl AuditLog {
         }
 
         let root = tree::root::<Sha384>(&chain.leaves);
-        let created_at = not_before(now_rfc3339(), &chain.last_created_at);
+        let created_at = not_before(now_rfc3339(), &chain.last_created_at)?;
         let signature = sth::sign(&self.inner.keys, size, &root, &created_at);
         let seal_id = store::insert_seal(&mut *tx, size, &root, &created_at, &signature).await?;
         tx.commit().await?;
@@ -609,6 +655,94 @@ impl AuditLog {
         Ok(Some(info))
     }
 
+    /// Checks the largest stored seal and returns its tree size and time.
+    ///
+    /// That seal decides whether a new seal is due. A forged row must not
+    /// stop the sealing in silence, so it gives an error, which the sealer
+    /// loop logs. The seal of an instance with another signing key fails too.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the signature does not verify with the
+    /// key of this instance, or when the seal covers more than `size` records.
+    fn check_last_seal(
+        &self,
+        seal: Option<store::SealRow>,
+        size: u64,
+    ) -> Result<Option<(u64, String)>> {
+        let Some(seal) = seal else {
+            return Ok(None);
+        };
+        let signed = Hash::try_from(seal.root.as_slice()).is_ok_and(|root| {
+            sth::verify(
+                &self.inner.keys,
+                seal.tree_size,
+                &root,
+                &seal.created_at,
+                &seal.sth_sig,
+            )
+        });
+
+        if !signed {
+            return Err(Error::Format(format!(
+                "seal {}: the signature does not verify with the key of this instance",
+                seal.id
+            )));
+        }
+
+        if seal.tree_size > size {
+            return Err(Error::Format(format!(
+                "seal {} covers {} records, but the log holds {size}",
+                seal.id, seal.tree_size
+            )));
+        }
+
+        Ok(Some((seal.tree_size, seal.created_at)))
+    }
+
+    /// Sends seals again to the timestamp services that have no proof or only a failed one.
+    ///
+    /// A seal row can stay without proofs when its instance stops between
+    /// the commit and the service calls. Only seals older than `min_age` are
+    /// sent, so a call does not race the instance that still submits. At most
+    /// [`RESUBMIT_LIMIT`] submissions run per call. The new proof never
+    /// replaces a proof that another instance stored in the meantime.
+    ///
+    /// Returns the number of submissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Db`] when the database fails. Service errors are stored as failed proofs.
+    pub async fn resubmit_unproven(&self, min_age: Duration) -> Result<usize> {
+        let proofs = store::proofs(&self.inner.pool, false).await?;
+        let now = now_rfc3339();
+        let mut sent = 0;
+
+        for seal in store::seals(&self.inner.pool).await? {
+            let old_enough = age(&seal.created_at, &now).is_some_and(|a| a >= min_age);
+            let Ok(root) = Hash::try_from(seal.root.as_slice()) else {
+                continue;
+            };
+
+            if !old_enough {
+                continue;
+            }
+
+            for sealer in &self.inner.sealers {
+                if sent >= RESUBMIT_LIMIT || has_proof(&proofs, seal.id, sealer.name()) {
+                    continue;
+                }
+
+                let attestation = run_sealer(sealer.as_ref(), &root).await;
+                store::fill_proof(&self.inner.pool, seal.id, sealer.name(), &attestation).await?;
+                self.emit(Event::SealUpdated(self.seal_info(seal.id).await?));
+                sent += 1;
+            }
+        }
+
+        Ok(sent)
+    }
+
     /// Lets every sealer load what its offline checks need, such as the TSA CRL.
     ///
     /// A failure only logs a warning: the checks then report the status as unknown.
@@ -623,7 +757,8 @@ impl AuditLog {
     /// Tries to upgrade all pending proofs, for example OpenTimestamps
     /// proofs that got a Bitcoin confirmation.
     ///
-    /// First it lets every sealer refresh its offline data (see [`Sealer::refresh`]).
+    /// First it lets every sealer refresh its offline data (see [`Sealer::refresh`]),
+    /// and sends seals without proofs again (see [`AuditLog::resubmit_unproven`]).
     ///
     /// Returns the number of upgraded proofs.
     ///
@@ -632,6 +767,7 @@ impl AuditLog {
     /// Returns [`Error::Db`] when the database fails. Service errors are logged.
     pub async fn upgrade_pending(&self) -> Result<usize> {
         self.refresh_sealers().await;
+        self.resubmit_unproven(RESUBMIT_AFTER).await?;
         let mut upgraded = 0;
 
         for row in store::proofs(&self.inner.pool, true).await? {
@@ -785,8 +921,9 @@ impl AuditLog {
     /// log seals at the policy's rate, not once per instance. Before the
     /// first seal, `every_t` counts from `started`.
     async fn seal_due(&self, every_n: u64, every_t: Duration, started: Instant) -> Result<bool> {
-        let size = self.synced_chain().await.len();
         let last = store::last_seal(&self.inner.pool).await?;
+        let size = self.synced_chain().await.len();
+        let last = self.check_last_seal(last, size)?;
         let new_records = size.saturating_sub(last.as_ref().map_or(0, |(s, _)| *s));
         let waited = match &last {
             Some((_, created_at)) => age(created_at, &now_rfc3339()).unwrap_or(Duration::MAX),
@@ -875,14 +1012,30 @@ fn record_of(row: &RecordRow, leaf: Hash) -> Record {
     }
 }
 
-/// Returns `now`, or `previous` when the clock of this instance is behind it.
+/// Returns `now`, or `previous` when the clock of this instance is a little behind it.
 ///
 /// `created_at` then never goes back along the log, even when the clocks of
 /// several instances differ. Both use the same fixed-width format, so the
 /// text order is the time order.
-fn not_before(now: String, previous: &str) -> String {
+///
+/// # Errors
+///
+/// Returns [`Error::Format`] when `previous` is more than [`MAX_CLOCK_LAG`]
+/// after `now`, or does not parse. One row with a time in the future must
+/// not fix the time of all later records.
+fn not_before(now: String, previous: &str) -> Result<String> {
     if now.as_str() >= previous {
-        return now;
+        return Ok(now);
+    }
+
+    let lag = age(&now, previous).unwrap_or(Duration::MAX);
+
+    if lag > MAX_CLOCK_LAG {
+        return Err(Error::Format(format!(
+            "the last record has the time {previous}, which is after the clock of this instance \
+             ({now}) by more than {} s; check the clocks",
+            MAX_CLOCK_LAG.as_secs()
+        )));
     }
 
     tracing::warn!(
@@ -891,7 +1044,49 @@ fn not_before(now: String, previous: &str) -> String {
         "clock is behind the last record; using its time"
     );
 
-    previous.to_owned()
+    Ok(previous.to_owned())
+}
+
+/// Returns true when `proofs` holds a proof of `backend` for seal `seal_id` that did not fail.
+fn has_proof(proofs: &[store::ProofRow], seal_id: i64, backend: &str) -> bool {
+    proofs
+        .iter()
+        .any(|p| p.seal_id == seal_id && p.backend == backend && p.status != Status::Failed)
+}
+
+/// Builds the chain from the rows that `open` loaded, up to the first gap in the indexes.
+///
+/// After a gap, [`sync`] fails, so appends and seals fail closed until an
+/// operator repairs the log. The highest DEK id counts all rows, so a new
+/// key never reuses an id.
+fn chain_of(rows: &[RecordRow], max_stored_dek: Option<u64>) -> Chain {
+    let mut chain = Chain {
+        leaves: Vec::with_capacity(rows.len()),
+        max_header_dek: 0,
+        last_created_at: String::new(),
+    };
+
+    for (row, expected) in rows.iter().zip(0_u64..) {
+        if row.idx != expected {
+            tracing::warn!(
+                idx = row.idx,
+                expected,
+                "record indexes have a gap; writes fail"
+            );
+            break;
+        }
+
+        chain.push(row, leaf_of(row));
+    }
+
+    chain.max_header_dek = rows
+        .iter()
+        .filter_map(|r| dek::key_id(&r.envelope).ok())
+        .chain(max_stored_dek)
+        .max()
+        .unwrap_or(0);
+
+    chain
 }
 
 /// Returns how long before `now` the time `then` was, or `None` when either does not parse.
