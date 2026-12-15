@@ -395,7 +395,7 @@ function renderSeals() {
       <div class="detail">${detail}</div>
       <div class="files">${files.map((f) => `<a href="/api/download/seal/${s.id}/${f}" download>${f}</a>`).join("")}</div>
     </article>`;
-  }).join("") + (state.seals.length > 4 ? `<p class="more">${state.seals.length - 4} earlier seals are marked on the tree.</p>` : "");
+  }).join("") + (state.seals.length > 4 ? `<p class="more">${state.seals.length - 4} earlier seal${state.seals.length - 4 === 1 ? " is" : "s are"} marked on the tree.</p>` : "");
 }
 
 function logEvent(html, cls = "") {
@@ -409,7 +409,8 @@ function logEvent(html, cls = "") {
 function verdict(v) {
   if (!v.leaf_matches || !v.decrypts) return "tampered";
   const s = v.seal;
-  const sealOk = !s || (s.signature_valid && s.root_matches && s.bindings.every((b) => b.bound) && v.inclusion_valid);
+  const anchored = s && s.bindings.some((b) => b.bound && b.status !== "failed");
+  const sealOk = !s || (s.signature_valid && s.root_matches && s.bindings.every((b) => b.bound) && anchored && v.inclusion_valid);
   return sealOk ? "intact" : "broken";
 }
 const VERDICT = { intact: ["Intact", ""], tampered: ["Tampered", "bad"], broken: ["Seal broken", "warn"] };
