@@ -597,7 +597,9 @@ impl AuditLog {
     /// newest key, and the erasure stores its `dek-erased` record on a new
     /// key in the same transaction. So a copied row of an erased key cannot
     /// follow the last record. When the record could not be written, rows of
-    /// the erased key at the tail fail until a later append uses a newer key.
+    /// the erased key at the tail fail on instances that did not hold them yet,
+    /// until a later record uses a newer key. Only an instance that holds those
+    /// rows can append it, or any instance after a restart (`open` does not check rows).
     ///
     /// Returns the key id when the key is erased: the caller must then
     /// confirm the row with a later row that decrypts. A later row that
