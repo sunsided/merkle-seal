@@ -167,6 +167,7 @@ impl AuditLog {
         }
 
         store::fill_missing_kek_ids(&pool, &keys.public().kek_id()).await?;
+        fill_record_dek_ids(&pool, &rows).await?;
 
         let leaves: Vec<Hash> = rows.iter().map(leaf_of).collect();
         let sealed_size = store::seals(&pool).await?.last().map_or(0, |s| s.tree_size);
@@ -266,6 +267,7 @@ impl AuditLog {
             idx,
             created_at,
             kind: kind.to_owned(),
+            dek_id: Some(dek::key_id(&envelope)?),
             envelope,
             leaf_hash: Vec::new(),
         };
@@ -680,6 +682,23 @@ async fn run_sealer(sealer: &dyn Sealer, root: &Hash) -> Attestation {
             }
         }
     }
+}
+
+/// Copies the DEK id from the envelope header into `records.dek_id` where the column is empty.
+///
+/// Rows whose header does not parse stay empty; the audit reports them.
+async fn fill_record_dek_ids(pool: &SqlitePool, rows: &[RecordRow]) -> Result<()> {
+    let missing: Vec<(u64, u64)> = rows
+        .iter()
+        .filter(|r| r.dek_id.is_none())
+        .filter_map(|r| dek::key_id(&r.envelope).ok().map(|id| (r.idx, id)))
+        .collect();
+
+    if missing.is_empty() {
+        return Ok(());
+    }
+
+    store::fill_missing_record_dek_ids(pool, &missing).await
 }
 
 /// Returns the leaf hash of a row, computed from the stored bytes.

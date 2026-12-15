@@ -1,5 +1,8 @@
 //! Operator tool for the data key lifecycle: list, rotate the KEK, crypto-erase.
 //!
+//! `list` shows the record range of each key, so you see what an erasure
+//! makes unreadable before you run it.
+//!
 //! ```text
 //! cargo run --example keyctl -- list
 //! cargo run --example keyctl -- rotate-kek
@@ -48,15 +51,24 @@ async fn main() -> Result<(), Error> {
 async fn list(pool: &sqlx::SqlitePool, keys_dir: &Path) -> Result<(), Error> {
     let current = Keys::load(keys_dir)?.public().kek_id();
 
-    println!("id  created_at                kek                state");
+    let usage = store::dek_usage(pool).await?;
+
+    println!("id  created_at                kek                records      state");
     for key in store::deks(pool).await? {
         let kek = hex::encode(key.kek_id.get(..8).unwrap_or_default());
+        let records = usage.iter().find(|u| u.dek_id == key.id).map_or_else(
+            || "-".to_owned(),
+            |u| format!("{}..={}", u.first_idx, u.last_idx),
+        );
         let state = match (&key.erased_at, key.kek_id == current) {
             (Some(at), _) => format!("erased {at}"),
             (None, true) => "wrapped by current KEK".to_owned(),
             (None, false) => "wrapped by ANOTHER KEK".to_owned(),
         };
-        println!("{:<3} {}  {kek}…  {state}", key.id, key.created_at);
+        println!(
+            "{:<3} {}  {kek}…  {records:<12} {state}",
+            key.id, key.created_at
+        );
     }
 
     Ok(())

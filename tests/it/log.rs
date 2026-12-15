@@ -219,6 +219,11 @@ async fn database_without_data_keys_does_not_open() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log = open(dir.path()).await;
     append(&log, 1).await;
+    // Simulate a database from before DEK support: no keys, no references.
+    sqlx::query("UPDATE records SET dek_id = NULL")
+        .execute(log.pool())
+        .await
+        .expect("clear");
     sqlx::query("DELETE FROM deks")
         .execute(log.pool())
         .await
@@ -350,6 +355,62 @@ async fn signed_erasure_survives_a_kek_rotation() {
     let v = log.verify_record(0).await.expect("verify");
     assert!(v.dek_erased && v.is_valid());
     assert!(log.decrypt(3).await.is_ok());
+}
+
+#[tokio::test]
+async fn records_reference_their_data_key() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+
+    let usage = store::dek_usage(log.pool()).await.expect("usage");
+    assert_eq!(
+        usage
+            .iter()
+            .map(|u| (u.dek_id, u.first_idx, u.last_idx, u.records))
+            .collect::<Vec<_>>(),
+        [(1, 0, 2, 3), (2, 3, 3, 1)]
+    );
+
+    // The foreign key refuses to delete a key that records use.
+    assert!(
+        sqlx::query("DELETE FROM deks WHERE id = 1")
+            .execute(log.pool())
+            .await
+            .is_err()
+    );
+
+    // A changed column is reported; the header stays authoritative.
+    sqlx::query("UPDATE records SET dek_id = 2 WHERE idx = 0")
+        .execute(log.pool())
+        .await
+        .expect("change");
+    let joined = log.audit().await.expect("audit").problems.join("\n");
+    assert!(
+        joined.contains("record 0: dek_id column Some(2) differs"),
+        "{joined}"
+    );
+    assert!(log.decrypt(0).await.is_ok());
+}
+
+#[tokio::test]
+async fn missing_dek_id_column_is_filled_at_open() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+    sqlx::query("UPDATE records SET dek_id = NULL")
+        .execute(log.pool())
+        .await
+        .expect("clear");
+    drop(log);
+
+    let log = open(dir.path()).await;
+    assert_eq!(log.open_audit().problems, Vec::<String>::new());
+    let filled: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE dek_id IS NOT NULL")
+        .fetch_one(log.pool())
+        .await
+        .expect("count");
+    assert_eq!(filled, 4);
 }
 
 #[tokio::test]

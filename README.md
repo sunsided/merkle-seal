@@ -68,6 +68,7 @@ erDiagram
         TEXT created_at "RFC 3339 UTC, ms"
         TEXT kind "record type, e.g. weather"
         BLOB envelope "DEK id + AES-256-GCM payload"
+        INTEGER dek_id FK "copy of the header id, checked"
         BLOB leaf_hash "SHA-384 leaf, display only"
     }
     seals {
@@ -93,7 +94,7 @@ erDiagram
         TEXT erased_at "set by crypto-erasure"
         BLOB erase_sig "ML-DSA-65 over the erasure"
     }
-    deks ||..o{ records : "encrypts (id in envelope)"
+    deks ||--o{ records : "encrypts (id in envelope + FK)"
     seals ||--o{ seal_proofs : "anchored by"
     seals }o..o{ records : "covers idx < tree_size"
 ```
@@ -109,9 +110,19 @@ Records use envelope encryption with two key levels:
 - The **key encryption key (KEK)**, the operator's ML-KEM-768 + X25519 key pair, wraps each
   DEK. Only the wrapped DEK is stored, in `deks`.
 
-A record names its DEK in the envelope header, not in a foreign key column. So the DEK id is
-inside the leaf hash. The `deks` table is outside the Merkle tree on purpose: if you re-wrap
-the DEKs under a new KEK, no leaf changes and every seal stays valid.
+A record names its DEK twice:
+
+- **In the envelope header.** The leaf hash covers it, so it is sealed and timestamped. All
+  checks and decryption use this id.
+- **In `records.dek_id`**, a foreign key to `deks` (`ON DELETE RESTRICT`, with
+  `PRAGMA foreign_keys = ON`). The column is outside the leaf hash, so it is never trusted. It
+  makes joins possible (`keyctl list` shows the record range of each key, so you see what an
+  erasure makes unreadable), and the database refuses to delete a DEK that records use. The
+  audit reports a column that differs from the header, and a header id without a `deks` row.
+  Rows from before the column existed get it from the header when the log opens.
+
+The `deks` table is outside the Merkle tree on purpose: if you re-wrap the DEKs under a new
+KEK, no leaf changes and every seal stays valid.
 
 ### What the rows look like
 

@@ -24,6 +24,10 @@ pub struct RecordRow {
     pub envelope: Vec<u8>,
     /// Leaf hash at insert time. For display only; never trusted.
     pub leaf_hash: Vec<u8>,
+    /// Id of the DEK, a foreign key to `deks`. A copy of the id in the
+    /// envelope header, for queries; never trusted. `None` only for rows
+    /// from before the column existed, until the log fills it in.
+    pub dek_id: Option<u64>,
 }
 
 /// One stored signed tree head.
@@ -71,7 +75,8 @@ pub async fn connect(url: &str) -> Result<SqlitePool> {
         .create_if_missing(true)
         .journal_mode(SqliteJournalMode::Wal)
         // Crypto-erasure must not leave the old wrapped key in free pages.
-        .pragma("secure_delete", "ON");
+        .pragma("secure_delete", "ON")
+        .foreign_keys(true);
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
         .connect_with(options)
@@ -85,13 +90,15 @@ pub async fn connect(url: &str) -> Result<SqlitePool> {
 /// Inserts one record.
 pub(crate) async fn insert_record(pool: &SqlitePool, row: &RecordRow) -> Result<()> {
     sqlx::query(
-        "INSERT INTO records (idx, created_at, kind, envelope, leaf_hash) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO records (idx, created_at, kind, envelope, leaf_hash, dek_id) \
+         VALUES (?, ?, ?, ?, ?, ?)",
     )
     .bind(to_i64(row.idx)?)
     .bind(&row.created_at)
     .bind(&row.kind)
     .bind(&row.envelope)
     .bind(&row.leaf_hash)
+    .bind(row.dek_id.map(to_i64).transpose()?)
     .execute(pool)
     .await?;
 
@@ -103,7 +110,7 @@ pub(crate) async fn records(pool: &SqlitePool, limit: Option<u64>) -> Result<Vec
     let limit = limit.map_or(Ok(i64::MAX), to_i64)?;
 
     sqlx::query(
-        "SELECT idx, created_at, kind, envelope, leaf_hash FROM records WHERE idx < ? ORDER BY idx",
+        "SELECT idx, created_at, kind, envelope, leaf_hash, dek_id FROM records WHERE idx < ? ORDER BY idx",
     )
     .bind(limit)
     .fetch_all(pool)
@@ -115,13 +122,15 @@ pub(crate) async fn records(pool: &SqlitePool, limit: Option<u64>) -> Result<Vec
 
 /// Loads one record.
 pub(crate) async fn record(pool: &SqlitePool, idx: u64) -> Result<Option<RecordRow>> {
-    sqlx::query("SELECT idx, created_at, kind, envelope, leaf_hash FROM records WHERE idx = ?")
-        .bind(to_i64(idx)?)
-        .fetch_optional(pool)
-        .await?
-        .as_ref()
-        .map(record_from_row)
-        .transpose()
+    sqlx::query(
+        "SELECT idx, created_at, kind, envelope, leaf_hash, dek_id FROM records WHERE idx = ?",
+    )
+    .bind(to_i64(idx)?)
+    .fetch_optional(pool)
+    .await?
+    .as_ref()
+    .map(record_from_row)
+    .transpose()
 }
 
 /// Converts a database row into a [`RecordRow`].
@@ -132,6 +141,10 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RecordRow> {
         kind: row.try_get("kind")?,
         envelope: row.try_get("envelope")?,
         leaf_hash: row.try_get("leaf_hash")?,
+        dek_id: row
+            .try_get::<Option<i64>, _>("dek_id")?
+            .map(to_u64)
+            .transpose()?,
     })
 }
 
@@ -307,6 +320,65 @@ pub(crate) async fn max_dek_id(pool: &SqlitePool) -> Result<Option<u64>> {
         .await?;
 
     id.map(to_u64).transpose()
+}
+
+/// Sets `records.dek_id` on rows from before the column existed, in one transaction.
+pub(crate) async fn fill_missing_record_dek_ids(
+    pool: &SqlitePool,
+    ids: &[(u64, u64)],
+) -> Result<()> {
+    let mut tx = pool.begin().await?;
+
+    for (idx, dek_id) in ids {
+        sqlx::query("UPDATE records SET dek_id = ? WHERE idx = ? AND dek_id IS NULL")
+            .bind(to_i64(*dek_id)?)
+            .bind(to_i64(*idx)?)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
+
+    Ok(())
+}
+
+/// Index range and count of the records that each DEK encrypts.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DekUsage {
+    /// Id of the DEK.
+    pub dek_id: u64,
+    /// Lowest record index.
+    pub first_idx: u64,
+    /// Highest record index.
+    pub last_idx: u64,
+    /// Number of records.
+    pub records: u64,
+}
+
+/// Returns the record range of every DEK that records use, from `records.dek_id`.
+///
+/// The column is not trusted; use the result for display and planning only.
+///
+/// # Errors
+///
+/// Returns [`Error::Db`] when the query fails.
+pub async fn dek_usage(pool: &SqlitePool) -> Result<Vec<DekUsage>> {
+    sqlx::query(
+        "SELECT dek_id, MIN(idx) AS first_idx, MAX(idx) AS last_idx, COUNT(*) AS n \
+         FROM records WHERE dek_id IS NOT NULL GROUP BY dek_id ORDER BY dek_id",
+    )
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(|row| {
+        Ok(DekUsage {
+            dek_id: to_u64(row.try_get("dek_id")?)?,
+            first_idx: to_u64(row.try_get("first_idx")?)?,
+            last_idx: to_u64(row.try_get("last_idx")?)?,
+            records: to_u64(row.try_get("n")?)?,
+        })
+    })
+    .collect()
 }
 
 /// Sets `kek_id` on rows from before the KEK id column existed.

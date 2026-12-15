@@ -108,6 +108,7 @@ impl AuditLog {
 
         let mut problems = self.compare_with_memory(&fresh).await;
         problems.extend(self.keyring_problems().await?);
+        problems.extend(self.dek_reference_problems().await?);
 
         for seal in &seals {
             problems.extend(describe_problems(&self.check_seal(seal, &fresh, &proofs)));
@@ -158,6 +159,46 @@ impl AuditLog {
                 }
             })
             .collect())
+    }
+
+    /// Lists records whose DEK reference is wrong.
+    ///
+    /// The id in the envelope header is the trusted one. The check reports a
+    /// `records.dek_id` that differs from it, and a header id without a
+    /// `deks` row (a deleted key, not an erasure).
+    async fn dek_reference_problems(&self) -> Result<Vec<String>> {
+        let known: std::collections::HashSet<u64> = store::deks(&self.inner.pool)
+            .await?
+            .iter()
+            .map(|k| k.id)
+            .collect();
+        let mut problems = Vec::new();
+        let mut missing = std::collections::BTreeMap::<u64, u64>::new();
+
+        for row in store::records(&self.inner.pool, None).await? {
+            let Ok(header) = dek::key_id(&row.envelope) else {
+                continue;
+            };
+
+            if row.dek_id != Some(header) {
+                problems.push(format!(
+                    "record {}: dek_id column {:?} differs from the envelope header ({header})",
+                    row.idx, row.dek_id
+                ));
+            }
+
+            if !known.contains(&header) {
+                *missing.entry(header).or_default() += 1;
+            }
+        }
+
+        problems.extend(
+            missing
+                .iter()
+                .map(|(id, count)| format!("data key {id} is missing, but {count} records use it")),
+        );
+
+        Ok(problems)
     }
 
     /// Lists records whose current hash differs from the in-memory leaf.
