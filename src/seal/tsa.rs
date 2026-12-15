@@ -3,15 +3,18 @@
 //! The sealer sends the SHA-384 imprint of `root.bin` to a TSA and stores the
 //! complete `TimeStampResp`. The answer is final at once.
 //!
-//! The TSA signs with a classical algorithm (RSA at freetsa.org). The
-//! operator ML-DSA signature on the tree head gives the post-quantum
-//! protection.
+//! The library verifies each token completely: the CMS
+//! signature, the signed attributes, and the certificate chain to a pinned
+//! root at the token's `genTime`. By default the root is the freetsa.org
+//! root CA, pinned by its SHA-256 fingerprint
+//! `a6379e7c…1d18aabc`; set another with [`Rfc3161::with_trust_anchor`].
 //!
-//! shortcut: the library does not check the TSA signature or its
-//! certificate chain. Verify with
-//! `openssl ts -verify -data root.bin -in root.tsr -CAfile cacert.pem -untrusted tsa.crt`.
+//! The TSA signs with classical algorithms (ECDSA P-384, under an RSA-4096
+//! root at freetsa.org). The operator ML-DSA signature on the tree head gives
+//! the post-quantum protection.
 
 mod der;
+mod token;
 
 use der::Reader;
 
@@ -33,6 +36,12 @@ const SHA384_ALGORITHM: [u8; 15] = [
 /// Contents of the `id-sha384` object identifier.
 const SHA384_OID: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x02];
 
+/// DER of the freetsa.org root CA certificate, the default trust anchor.
+///
+/// SHA-256 fingerprint
+/// `a6379e7cecc05faa3cbf076013d745e327bbbaa38c0b9af22469d4701d18aabc`.
+pub const FREETSA_ROOT: &[u8] = include_bytes!("tsa/freetsa-root.der");
+
 /// Largest TSA response that the sealer accepts.
 const MAX_RESPONSE_LEN: usize = 64 * 1024;
 
@@ -43,6 +52,8 @@ pub struct Rfc3161 {
     client: reqwest::Client,
     /// TSA endpoint URL.
     url: String,
+    /// DER of the root certificate that every token must chain to.
+    trust_anchor: Vec<u8>,
 }
 
 impl Rfc3161 {
@@ -52,13 +63,36 @@ impl Rfc3161 {
         Self::with_url(client, DEFAULT_URL)
     }
 
-    /// Creates a sealer for the TSA at `url`.
+    /// Creates a sealer for the TSA at `url`, with [`FREETSA_ROOT`] as trust anchor.
+    ///
+    /// For another TSA, also set its root with [`Rfc3161::with_trust_anchor`].
     #[must_use]
     pub fn with_url(client: reqwest::Client, url: &str) -> Self {
         Self {
             client,
             url: url.to_owned(),
+            trust_anchor: FREETSA_ROOT.to_vec(),
         }
+    }
+
+    /// Sets the DER root certificate that every token must chain to.
+    #[must_use]
+    pub fn with_trust_anchor(mut self, root_der: Vec<u8>) -> Self {
+        self.trust_anchor = root_der;
+        self
+    }
+
+    /// Checks a complete response: the token signature, its chain, and the imprint.
+    fn verify(&self, response: &[u8], imprint: &[u8; 48]) -> Result<TstInfo> {
+        let info = TstInfo::parse_response(response)?;
+
+        if info.hash_oid != SHA384_OID || info.hashed_message != imprint {
+            return Err(Error::Format("TSA imprint does not match the root".into()));
+        }
+
+        token::verify(signed_data(response)?, &self.trust_anchor, &info.gen_time)?;
+
+        Ok(info)
     }
 
     /// Sends a request and returns the raw response body.
@@ -90,9 +124,9 @@ impl Sealer for Rfc3161 {
             let nonce = random_nonce()?;
             let imprint = root_sha384(root);
             let response = self.post(build_request(&imprint, nonce)).await?;
-            let info = TstInfo::parse_response(&response)?;
+            let info = self.verify(&response, &imprint)?;
 
-            if info.hashed_message != imprint || info.nonce.as_deref() != Some(nonce.as_slice()) {
+            if info.nonce.as_deref() != Some(nonce.as_slice()) {
                 return Err(sealer_error("TSA answer does not match the request".into()));
             }
 
@@ -106,13 +140,7 @@ impl Sealer for Rfc3161 {
     }
 
     fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()> {
-        let info = TstInfo::parse_response(proof)?;
-
-        if info.hash_oid != SHA384_OID || info.hashed_message != root_sha384(root) {
-            return Err(Error::Format("TSA imprint does not match the root".into()));
-        }
-
-        Ok(())
+        self.verify(proof, &root_sha384(root)).map(|_| ())
     }
 }
 
@@ -177,13 +205,7 @@ impl TstInfo {
     ///                              encapContentInfo SEQUENCE { OID, [0] OCTET STRING }, ... }
     /// ```
     fn parse_response(response: &[u8]) -> Result<Self> {
-        let mut resp = Reader::new(response).nested(der::SEQUENCE)?;
-        check_status(resp.nested(der::SEQUENCE)?)?;
-
-        let mut content_info = resp.nested(der::SEQUENCE)?;
-        content_info.expect(der::OID)?;
-
-        let mut signed_data = content_info.nested(der::CONTEXT_0)?.nested(der::SEQUENCE)?;
+        let mut signed_data = signed_data(response)?;
         signed_data.expect(der::INTEGER)?;
         signed_data.expect(der::SET)?;
 
@@ -222,6 +244,19 @@ impl TstInfo {
             nonce,
         })
     }
+}
+
+/// Returns a reader over the contents of the CMS `SignedData` in a `TimeStampResp`.
+///
+/// Checks the PKI status on the way.
+fn signed_data(response: &[u8]) -> Result<Reader<'_>> {
+    let mut resp = Reader::new(response).nested(der::SEQUENCE)?;
+    check_status(resp.nested(der::SEQUENCE)?)?;
+
+    let mut content_info = resp.nested(der::SEQUENCE)?;
+    content_info.expect(der::OID)?;
+
+    content_info.nested(der::CONTEXT_0)?.nested(der::SEQUENCE)
 }
 
 /// Checks that `PKIStatusInfo.status` is `granted` (0) or `grantedWithMods` (1).

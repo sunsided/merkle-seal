@@ -28,7 +28,7 @@ path leads to the signed root, and light-blue nodes are the inclusion proof.*
 | Data key wrapping (KEK)           | ML-KEM-768 + X25519 → HKDF-SHA384 → AES-256-GCM        | PQ hybrid                                         |
 | Outbound HTTPS                    | rustls + aws-lc-rs, `X25519MLKEM768` offered first     | PQ hybrid when the server supports it             |
 | OpenTimestamps anchor             | SHA-256 commitments + Bitcoin PoW                      | hash-based, outside our control                   |
-| RFC 3161 token                    | TSA's RSA signature                                    | **classical**, outside our control; ML-DSA STH covers it |
+| RFC 3161 token                    | TSA's ECDSA P-384 signature, RSA-4096 root (freetsa)   | **classical**, outside our control; ML-DSA STH covers it |
 
 Leaves hash the **ciphertext**, so anyone with the database and the public key can audit
 integrity; only the key holder can read payloads. `idx`, `created_at` and `kind` stay in
@@ -41,7 +41,8 @@ Seal rows live in the same editable database as the records, so the database is 
 1. Every check re-hashes the stored rows.
 2. The ML-DSA-65 signature binds `(tree_size, root, created_at)`.
 3. The external proofs bind the root: TSA `messageImprint = SHA-384(root.bin)`,
-   OTS file digest `= SHA-256(root.bin)`.
+   OTS file digest `= SHA-256(root.bin)`. The TSA token is verified in full, see
+   [TSA token verification](#tsa-token-verification).
 4. A seal needs at least one external proof that commits to its root. A seal whose
    timestamp services all failed is reported as unanchored.
 5. `AuditLog::open` audits all seals; `verify_record(idx)` checks one record up to its
@@ -281,6 +282,37 @@ Env: `PORT`, `POLL_SECS`, `DB` (default `weather.db`), `KEYS` (default `demo-key
 The demo binds to `127.0.0.1` only and has no authentication (the tamper and erase endpoints
 write to the database).
 
+## TSA token verification
+
+Every RFC 3161 token is checked when it arrives and again at each audit and `verify_record`
+(`Rfc3161::check_binding`). A token that fails any step does not anchor its seal.
+
+1. **Imprint**: `messageImprint` is SHA-384 of `root.bin`, and the nonce matches the request.
+2. **CMS structure**: the token is a `SignedData` over `id-ct-TSTInfo` with exactly one signer.
+3. **Signed attributes**: `contentType` is `id-ct-TSTInfo`, `messageDigest` equals the hash
+   of the `TSTInfo`, and `signingCertificateV2` names the signer certificate by its hash.
+   The signer is found by that hash, never by the unsigned signer id.
+4. **Signature**: the TSA signature over the signed attributes verifies with the signer
+   certificate's key (ECDSA P-384 with SHA-512 at freetsa.org).
+5. **Chain**: the signer certificate chains to a **pinned root**, is valid at the token's
+   `genTime` (not today, so old tokens stay valid), and has the `timeStamping` extended key
+   usage. Chain building uses `rustls-webpki`, which the TLS stack already uses.
+
+The default root is the freetsa.org root CA, compiled in from
+`src/seal/tsa/freetsa-root.der`, with the SHA-256 fingerprint
+`a6379e7cecc05faa3cbf076013d745e327bbbaa38c0b9af22469d4701d18aabc`. The root that a token
+carries is never trusted, because anyone can put a self-signed root into a token. For another
+TSA, set its root with `Rfc3161::with_url(..).with_trust_anchor(root_der)`.
+
+> The pinned root was taken from a captured freetsa token. Before you rely on it, compare
+> its fingerprint with the one that freetsa.org publishes
+> (`openssl x509 -inform DER -in src/seal/tsa/freetsa-root.der -noout -fingerprint -sha256`).
+
+Not checked: revocation (no CRL or OCSP), and validity after the TSA certificate expires in
+2040. That needs an evidence record (RFC 4998), which renews the time-stamp before the
+certificate or its algorithm becomes weak. The TSA signature is classical either way; the
+ML-DSA-65 tree head signature is the post-quantum layer.
+
 ## Verify seals independently
 
 Download `root.bin`, `root.tsr`, `root.bin.ots`, `sth.sig` from the seal list.
@@ -299,7 +331,7 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 
 ## Limits
 
-- TSA signature / certificate chain is not verified in the library (use `openssl ts -verify`).
+- TSA tokens: no revocation check, and no renewal before the TSA certificate expires (see above).
 - Bitcoin attestations are not checked against block headers (use `ots verify`).
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.

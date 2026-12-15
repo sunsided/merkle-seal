@@ -1,4 +1,4 @@
-//! Minimal DER reader: just enough to walk a time-stamp response.
+//! Minimal DER reader: just enough to walk a time-stamp response and its CMS token.
 //!
 //! The reader supports single-byte tags and definite lengths of at most
 //! four bytes. It rejects all other encodings.
@@ -25,6 +25,9 @@ pub const SET: u8 = 0x31;
 
 /// Tag of `[0] EXPLICIT` (context-specific, constructed).
 pub const CONTEXT_0: u8 = 0xa0;
+
+/// Tag of `[1]` (context-specific, constructed).
+pub const CONTEXT_1: u8 = 0xa1;
 
 /// A cursor over a sequence of DER elements.
 #[derive(Debug, Clone, Copy)]
@@ -71,6 +74,28 @@ impl<'a> Reader<'a> {
         self.input = rest;
 
         Ok((*tag, contents))
+    }
+
+    /// Reads the next element and returns all its bytes: tag, length and contents.
+    ///
+    /// Signatures in X.509 and CMS cover these exact bytes, so callers must
+    /// not re-encode them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] for a malformed element.
+    pub fn raw(&mut self) -> Result<&'a [u8]> {
+        let start = self.input;
+        self.any()?;
+        let used = start.len() - self.input.len();
+
+        start.get(..used).ok_or_else(|| malformed("element bounds"))
+    }
+
+    /// Returns true when all elements were read.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.input.is_empty()
     }
 
     /// Reads the next element and checks that its tag is `tag`.

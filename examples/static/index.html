@@ -463,7 +463,7 @@ async function select(idx) {
     html += `<p class="group${result === "broken" ? " bad" : ""}">Seal S${s.seal.id}, records 0 to ${s.seal.tree_size - 1}${result === "broken" ? ". This record is unchanged, but another record under this seal was altered." : ""}</p><ul class="checks">
       ${check(s.signature_valid, "Tree head signature", "ML-DSA-65")}
       ${check(s.root_matches, "Records reproduce the signed root")}
-      ${s.bindings.map((b) => check(b.bound, b.backend === "tsa" ? "TSA token commits to root" : "Bitcoin proof commits to root", b.status, b.status === "pending")).join("")}
+      ${s.bindings.map((b) => check(b.bound, b.backend === "tsa" ? "TSA token signed, commits to root" : "Bitcoin proof commits to root", b.status, b.status === "pending")).join("")}
       ${check(v.inclusion_valid, "Inclusion proof", `${v.inclusion_path.length} hashes`)}
     </ul>`;
   } else {
