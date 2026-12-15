@@ -70,8 +70,19 @@ async fn list(pool: &sqlx::SqlitePool, keys_dir: &Path) -> Result<(), Error> {
 /// 2. Re-wrap all data keys in one transaction.
 /// 3. Move `<KEYS>` to `<KEYS>.retired-<unix time>`, and `<KEYS>.new` to `<KEYS>`.
 async fn rotate(pool: &sqlx::SqlitePool, keys_dir: &Path) -> Result<(), Error> {
-    let old = Keys::load(keys_dir)?;
     let staged = sibling(keys_dir, "new");
+
+    // A crash between the two renames leaves only the staged keys: finish the swap.
+    if !keys_dir.exists() && staged.exists() {
+        std::fs::rename(&staged, keys_dir)?;
+        println!(
+            "finished an interrupted rotation: {} is active",
+            keys_dir.display()
+        );
+        return Ok(());
+    }
+
+    let old = Keys::load(keys_dir)?;
 
     let new = if staged.exists() {
         println!("resuming with the staged keys in {}", staged.display());

@@ -2,6 +2,9 @@
 //!
 //! External timestamps prove when a root existed. The signed tree head proves
 //! who committed to the root. ML-DSA-65 (FIPS 204) is a post-quantum scheme.
+//!
+//! The same key signs crypto-erasure statements, so only the operator can
+//! mark a data key as erased on purpose.
 
 use ml_dsa::{EncodedVerifyingKey, MlDsa65, Signature, Signer as _, Verifier as _, VerifyingKey};
 
@@ -65,6 +68,36 @@ pub fn verify_with_public(
         created_at,
         signature,
     )
+}
+
+/// Domain separation label of an erasure statement.
+const ERASURE_LABEL: &[u8] = b"merkle-seal dek erased v1";
+
+/// Builds the exact erasure statement that the operator signs.
+fn erasure_message(dek_id: u64, erased_at: &str) -> Vec<u8> {
+    let mut msg = ERASURE_LABEL.to_vec();
+    msg.extend_from_slice(&dek_id.to_be_bytes());
+    crate::framing::put_bytes(&mut msg, erased_at.as_bytes());
+
+    msg
+}
+
+/// Signs the statement "data key `dek_id` was erased at `erased_at`".
+#[must_use]
+pub fn sign_erasure(keys: &Keys, dek_id: u64, erased_at: &str) -> Vec<u8> {
+    let signature: Signature<MlDsa65> = keys.signing().sign(&erasure_message(dek_id, erased_at));
+
+    signature.encode().to_vec()
+}
+
+/// Verifies an erasure statement with the operator key in `keys`.
+#[must_use]
+pub fn verify_erasure(keys: &Keys, dek_id: u64, erased_at: &str, signature: &[u8]) -> bool {
+    Signature::<MlDsa65>::try_from(signature).is_ok_and(|signature| {
+        keys.verifying()
+            .verify(&erasure_message(dek_id, erased_at), &signature)
+            .is_ok()
+    })
 }
 
 /// Verifies a tree head signature with a decoded key.

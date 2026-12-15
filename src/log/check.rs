@@ -130,22 +130,32 @@ impl AuditLog {
         Ok(report)
     }
 
-    /// Lists data keys that the current KEK cannot unwrap, because another KEK wrapped them.
+    /// Lists problems in the `deks` table.
     ///
-    /// This happens when a KEK rotation ran while this log was writing.
+    /// A key that another KEK wrapped cannot be unwrapped. This happens when
+    /// a KEK rotation ran while this log was writing. An erasure mark without
+    /// a valid operator signature is a change by someone without the signing
+    /// key.
     async fn keyring_problems(&self) -> Result<Vec<String>> {
         let current = self.inner.keys.public().kek_id();
 
         Ok(store::deks(&self.inner.pool)
             .await?
             .iter()
-            .filter(|k| k.erased_at.is_none() && k.kek_id != current)
-            .map(|k| {
-                format!(
-                    "data key {} is wrapped by another KEK ({}…); run the KEK rotation again with that KEK",
-                    k.id,
-                    hex::encode(k.kek_id.get(..8).unwrap_or_default())
-                )
+            .filter_map(|k| {
+                if k.erased_at.is_some() {
+                    (!crate::keyring::is_signed_erasure(&self.inner.keys, k)).then(|| {
+                        format!("data key {} is marked erased without a valid operator signature", k.id)
+                    })
+                } else {
+                    (k.kek_id != current).then(|| {
+                        format!(
+                            "data key {} is wrapped by another KEK ({}…); run the KEK rotation again with that KEK",
+                            k.id,
+                            hex::encode(k.kek_id.get(..8).unwrap_or_default())
+                        )
+                    })
+                }
             })
             .collect())
     }

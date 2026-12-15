@@ -236,6 +236,8 @@ pub struct DekRow {
     pub kek_id: Vec<u8>,
     /// Time of the crypto-erasure, or `None` while the key exists.
     pub erased_at: Option<String>,
+    /// Operator ML-DSA-65 signature over the erasure, see [`crate::crypto::sth::sign_erasure`].
+    pub erase_sig: Option<Vec<u8>>,
 }
 
 /// Inserts a KEK-wrapped data key.
@@ -259,13 +261,15 @@ pub(crate) async fn insert_dek(
 
 /// Loads the data key `id`.
 pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<DekRow>> {
-    sqlx::query("SELECT id, created_at, wrapped, kek_id, erased_at FROM deks WHERE id = ?")
-        .bind(to_i64(id)?)
-        .fetch_optional(pool)
-        .await?
-        .as_ref()
-        .map(dek_from_row)
-        .transpose()
+    sqlx::query(
+        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig FROM deks WHERE id = ?",
+    )
+    .bind(to_i64(id)?)
+    .fetch_optional(pool)
+    .await?
+    .as_ref()
+    .map(dek_from_row)
+    .transpose()
 }
 
 /// Loads all data keys, ordered by id.
@@ -274,12 +278,14 @@ pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<DekRow>> {
 ///
 /// Returns [`Error::Db`] when the query fails.
 pub async fn deks(pool: &SqlitePool) -> Result<Vec<DekRow>> {
-    sqlx::query("SELECT id, created_at, wrapped, kek_id, erased_at FROM deks ORDER BY id")
-        .fetch_all(pool)
-        .await?
-        .iter()
-        .map(dek_from_row)
-        .collect()
+    sqlx::query(
+        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig FROM deks ORDER BY id",
+    )
+    .fetch_all(pool)
+    .await?
+    .iter()
+    .map(dek_from_row)
+    .collect()
 }
 
 /// Converts a database row into a [`DekRow`].
@@ -290,6 +296,7 @@ fn dek_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DekRow> {
         wrapped: row.try_get("wrapped")?,
         kek_id: row.try_get("kek_id")?,
         erased_at: row.try_get("erased_at")?,
+        erase_sig: row.try_get("erase_sig")?,
     })
 }
 
@@ -335,14 +342,22 @@ pub(crate) async fn replace_wraps(
     flush_wal(pool).await
 }
 
-/// Crypto-erases data key `id`: clears its wrapped form and records the time.
+/// Crypto-erases data key `id`: clears its wrapped form and stores the signed erasure.
 ///
-/// Returns false when no such key exists or it was erased already.
-pub(crate) async fn erase_dek(pool: &SqlitePool, id: u64, erased_at: &str) -> Result<bool> {
+/// Returns false when no such key exists or it was erased already. The WAL
+/// is flushed in both cases, so a call after a failed flush completes it.
+pub(crate) async fn erase_dek(
+    pool: &SqlitePool,
+    id: u64,
+    erased_at: &str,
+    erase_sig: &[u8],
+) -> Result<bool> {
     let changed = sqlx::query(
-        "UPDATE deks SET wrapped = X'', erased_at = ? WHERE id = ? AND erased_at IS NULL",
+        "UPDATE deks SET wrapped = X'', erased_at = ?, erase_sig = ? \
+         WHERE id = ? AND erased_at IS NULL",
     )
     .bind(erased_at)
+    .bind(erase_sig)
     .bind(to_i64(id)?)
     .execute(pool)
     .await?
@@ -353,16 +368,38 @@ pub(crate) async fn erase_dek(pool: &SqlitePool, id: u64, erased_at: &str) -> Re
     Ok(changed == 1)
 }
 
+/// Number of checkpoint attempts before [`flush_wal`] gives up.
+const CHECKPOINT_ATTEMPTS: u32 = 20;
+
 /// Copies the WAL into the main file and truncates it.
 ///
 /// With `secure_delete`, this leaves no copy of replaced key bytes in the
-/// WAL or in free pages of this database file.
+/// WAL or in free pages of this database file. An open read transaction
+/// on another connection can block the checkpoint. SQLite reports that in
+/// the result row, not as an error, so the row is checked and the
+/// checkpoint is tried again.
 async fn flush_wal(pool: &SqlitePool) -> Result<()> {
-    sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
-        .execute(pool)
-        .await?;
+    for attempt in 1..=CHECKPOINT_ATTEMPTS {
+        let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+            .fetch_one(pool)
+            .await?;
+        let busy: i64 = row.try_get(0)?;
+        let log: i64 = row.try_get(1)?;
+        let checkpointed: i64 = row.try_get(2)?;
 
-    Ok(())
+        if busy == 0 && log == checkpointed {
+            return Ok(());
+        }
+
+        tracing::debug!(attempt, busy, log, checkpointed, "WAL checkpoint blocked");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+
+    Err(Error::Format(
+        "the change is stored, but a reader blocked the WAL checkpoint: \
+         old key bytes can remain in the WAL; repeat the operation"
+            .into(),
+    ))
 }
 
 /// Converts a log position to the SQLite integer type.

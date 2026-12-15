@@ -329,7 +329,13 @@ impl AuditLog {
             .ok_or_else(|| Error::Format(format!("data key {id} is missing")))?;
 
         if stored.erased_at.is_some() {
-            return Err(Error::KeyErased(id));
+            return if crate::keyring::is_signed_erasure(&self.inner.keys, &stored) {
+                Err(Error::KeyErased(id))
+            } else {
+                Err(Error::Format(format!(
+                    "data key {id} is marked erased without a valid operator signature"
+                )))
+            };
         }
 
         Dek::unwrap(id, &self.inner.keys, &stored.wrapped)?.decrypt(
@@ -346,11 +352,18 @@ impl AuditLog {
     /// key. The database runs with `secure_delete` and flushes its WAL, so
     /// this file keeps no copy of the wrapped key. Backups still do.
     ///
+    /// The operator signs the erasure with the ML-DSA-65 key, so nobody
+    /// without that key can mark a key as erased: such a mark shows as
+    /// tampered. The log also appends a `dek-erased` record, so the next seal
+    /// timestamps the erasure.
+    ///
     /// Returns false when no such key exists or it was erased already.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Db`] when the update fails.
+    /// Returns [`Error::Db`] when the update fails, and [`Error::Format`]
+    /// when a reader blocked the WAL flush. Then the key is erased, but old
+    /// bytes can remain in the WAL: call `erase_dek` again.
     pub async fn erase_dek(&self, id: u64) -> Result<bool> {
         // Hold the append lock, so no append uses the key while it goes away.
         let leaves = self.inner.leaves.lock().await;
@@ -360,12 +373,19 @@ impl AuditLog {
             slot.active = None;
         }
 
-        let erased = store::erase_dek(&self.inner.pool, id, &now_rfc3339()).await?;
+        let erased_at = now_rfc3339();
+        let signature = sth::sign_erasure(&self.inner.keys, id, &erased_at);
+        let erased = store::erase_dek(&self.inner.pool, id, &erased_at, &signature).await?;
         drop(slot);
         drop(leaves);
 
         if erased {
             tracing::warn!(dek_id = id, "crypto-erased a data key");
+            self.append(
+                "dek-erased",
+                &serde_json::json!({ "dek_id": id, "erased_at": erased_at }),
+            )
+            .await?;
         }
 
         Ok(erased)

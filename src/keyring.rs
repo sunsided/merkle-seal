@@ -14,9 +14,9 @@
 
 use sqlx::SqlitePool;
 
-use crate::crypto::Keys;
 use crate::crypto::dek::Dek;
-use crate::store;
+use crate::crypto::{Keys, sth};
+use crate::store::{self, DekRow};
 use crate::{Error, Result};
 
 /// Result of a KEK rotation.
@@ -66,6 +66,13 @@ pub async fn rotate_kek(pool: &SqlitePool, old: &Keys, new: &Keys) -> Result<Rot
 
     for key in store::deks(pool).await? {
         if key.erased_at.is_some() {
+            if !is_signed_erasure(old, &key) {
+                return Err(Error::Key(format!(
+                    "data key {} is marked erased without a valid operator signature",
+                    key.id
+                )));
+            }
+
             rotation.erased += 1;
         } else if key.kek_id == new_id {
             rotation.already_new += 1;
@@ -86,4 +93,18 @@ pub async fn rotate_kek(pool: &SqlitePool, old: &Keys, new: &Keys) -> Result<Rot
     store::replace_wraps(pool, &wraps, &new_id).await?;
 
     Ok(rotation)
+}
+
+/// Returns true when `key` carries a valid, operator-signed crypto-erasure.
+///
+/// The wrapped key must be empty, and the ML-DSA-65 signature over
+/// `(id, erased_at)` must verify. Anything else that claims an erasure is
+/// a change by someone without the signing key.
+pub(crate) fn is_signed_erasure(keys: &Keys, key: &DekRow) -> bool {
+    match (&key.erased_at, &key.erase_sig) {
+        (Some(at), Some(sig)) => {
+            key.wrapped.is_empty() && sth::verify_erasure(keys, key.id, at, sig)
+        }
+        _ => false,
+    }
 }

@@ -198,8 +198,9 @@ What happens (`merkle_seal::keyring::rotate_kek`):
 3. Records, leaf hashes, roots and seals do not change. The work is one ML-KEM operation per
    DEK (one per epoch), not one per record.
 4. `keyctl` stages the new keys in `<KEYS>.new` first, and moves the old ones to
-   `<KEYS>.retired-<unix time>` only after the commit. Each step is safe to repeat after a
-   crash, and a second rotation skips rows that the new KEK wrapped already.
+   `<KEYS>.retired-<unix time>` only after the commit. Run it again after a crash: it reuses
+   the staged keys, skips rows that the new KEK wrapped already, and finishes an interrupted
+   directory swap. The rotation refuses erasure marks without a valid signature.
 
 If a log keeps running with the old KEK during a rotation, it wraps its next DEK with the old
 KEK. The startup audit then reports "data key N is wrapped by another KEK". Run the rotation
@@ -225,18 +226,21 @@ In the live demo, the inspector has a **Crypto-erase data key N** button
 
 1. Under the append lock, the log stops using the key. If it is the active DEK, the next
    append starts a new one.
-2. `deks.wrapped` is cleared and `erased_at` is set. The database runs with
-   `PRAGMA secure_delete = ON` and truncates its WAL afterwards, so this database file keeps no
-   copy of the wrapped key.
-3. `decrypt` returns `Error::KeyErased(id)`. `Verification::dek_erased` is true, and
+2. `deks.wrapped` is cleared, and `erased_at` is set together with `erase_sig`, the operator's
+   **ML-DSA-65 signature** over `(dek id, erased_at)`. The database runs with
+   `PRAGMA secure_delete = ON` and then truncates its WAL. The log checks the checkpoint
+   result: if a reader blocks it, `erase_dek` returns an error and you run it again.
+3. The log appends a `dek-erased` record, so the next seal timestamps the erasure.
+4. `decrypt` returns `Error::KeyErased(id)`. `Verification::dek_erased` is true, and
    `is_valid()` accepts the record when its leaf and seal check out.
+
+Only a signed erasure counts. An erasure mark that someone without the signing key wrote
+(for example, `wrapped` emptied by hand) is reported as **Tampered** and by the audit.
 
 The erasure unit is one epoch: with the default policy, up to 1024 records or one hour. To
 erase smaller units, use a smaller `DekPolicy`. Erasure covers this database file only.
 **Backups, replicas and file system snapshots still hold the wrapped key**; they become
-irrelevant only once you also rotate the KEK and destroy the retired keys. The erasure itself
-is not signed, so someone with write access can erase keys too. That destroys data, but it
-cannot change a record or forge one.
+irrelevant only once you also rotate the KEK and destroy the retired keys.
 
 ## Library
 

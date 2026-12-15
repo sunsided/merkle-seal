@@ -313,7 +313,10 @@ async fn crypto_erased_epoch_is_unreadable_but_not_tampered() {
     let log = open(dir.path()).await;
     assert_eq!(log.open_audit().problems, Vec::<String>::new());
 
-    for (idx, erased) in (0..).zip([true, true, true, false, false, false, true, false]) {
+    // Each erasure appends a signed `dek-erased` record (idx 7 under key 3, idx 8 under key 4).
+    for (idx, erased) in (0..).zip([
+        true, true, true, false, false, false, true, true, false, false,
+    ]) {
         let v = log.verify_record(idx).await.expect("verify");
         assert!(v.is_valid(), "record {idx}");
         assert_eq!(v.dek_erased, erased, "record {idx}");
@@ -324,6 +327,27 @@ async fn crypto_erased_epoch_is_unreadable_but_not_tampered() {
         log.decrypt(0).await,
         Err(merkle_seal::Error::KeyErased(1))
     ));
+}
+
+#[tokio::test]
+async fn unsigned_erasure_mark_counts_as_tampering() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 1).await;
+
+    sqlx::query("UPDATE deks SET wrapped = X'', erased_at = '2026-01-01T00:00:00.000Z'")
+        .execute(log.pool())
+        .await
+        .expect("forge");
+
+    let v = log.verify_record(0).await.expect("verify");
+    assert!(!v.dek_erased);
+    assert!(!v.is_valid());
+    let joined = log.audit().await.expect("audit").problems.join("\n");
+    assert!(
+        joined.contains("without a valid operator signature"),
+        "{joined}"
+    );
 }
 
 #[tokio::test]
