@@ -19,7 +19,7 @@ mod ocsp;
 mod token;
 
 use std::collections::HashMap;
-use std::sync::{Arc, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, Instant};
 
 use rustls::pki_types::UnixTime;
@@ -91,6 +91,11 @@ pub struct Rfc3161 {
     /// Verified OCSP answers by TSA certificate DER, with the time they loaded.
     /// `None` marks a certificate that a check saw and that the next refresh asks about.
     ocsp: Arc<RwLock<OcspCache>>,
+    /// Time of the last CRL download, also a failed one, so a blocked source costs one
+    /// timeout per [`CRL_MAX_AGE`], not one per seal.
+    crl_tried: Arc<Mutex<Option<Instant>>>,
+    /// Time of the last OCSP query per TSA certificate DER, also a failed one.
+    ocsp_tried: Arc<Mutex<HashMap<Vec<u8>, Instant>>>,
 }
 
 /// Verified OCSP answers by TSA certificate DER, with the time they loaded.
@@ -116,6 +121,8 @@ impl Rfc3161 {
             crl: Arc::default(),
             ocsp_url: Some(FREETSA_OCSP_URL.to_owned()),
             ocsp: Arc::default(),
+            crl_tried: Arc::default(),
+            ocsp_tried: Arc::default(),
         }
     }
 
@@ -137,18 +144,31 @@ impl Rfc3161 {
             return;
         }
 
-        let due: Vec<Vec<u8>> = self
+        let certs: Vec<Vec<u8>> = self
             .ocsp
             .read()
             .unwrap_or_else(PoisonError::into_inner)
-            .iter()
-            .filter(|(_, answer)| {
-                answer
-                    .as_ref()
-                    .is_none_or(|(_, loaded)| loaded.elapsed() >= OCSP_MAX_AGE)
-            })
-            .map(|(cert, _)| cert.clone())
+            .keys()
+            .cloned()
             .collect();
+        let due: Vec<Vec<u8>> = {
+            let mut tried = self
+                .ocsp_tried
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            certs
+                .into_iter()
+                .filter(|cert| {
+                    let due = tried
+                        .get(cert)
+                        .is_none_or(|at| at.elapsed() >= OCSP_MAX_AGE);
+                    if due {
+                        tried.insert(cert.clone(), Instant::now());
+                    }
+                    due
+                })
+                .collect()
+        };
 
         for cert in due {
             if let Err(e) = self.query_ocsp(&cert).await {
@@ -248,13 +268,19 @@ impl Rfc3161 {
         Ok(())
     }
 
-    /// Returns true when no CRL is cached, or the cached one is older than [`CRL_MAX_AGE`].
+    /// Returns true when no download was tried for [`CRL_MAX_AGE`], and records this attempt.
     fn crl_is_due(&self) -> bool {
-        self.crl
-            .read()
-            .unwrap_or_else(PoisonError::into_inner)
-            .as_ref()
-            .is_none_or(|(_, loaded)| loaded.elapsed() >= CRL_MAX_AGE)
+        let mut tried = self
+            .crl_tried
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let due = tried.is_none_or(|at| at.elapsed() >= CRL_MAX_AGE);
+
+        if due {
+            *tried = Some(Instant::now());
+        }
+
+        due
     }
 
     /// Downloads the CRL from `crl_url` and caches it. Does nothing without a URL.
@@ -610,7 +636,12 @@ mod tests {
             .verify(
                 include_bytes!("../../tests/fixtures/test-pki/ocsp-good.der"),
                 root,
-                None,
+                Some(
+                    &super::Crl::parse(include_bytes!(
+                        "../../tests/fixtures/test-pki/older-empty.crl"
+                    ))
+                    .expect("CRL"),
+                ),
                 super::token::tests::at("2026-12-15T13:10:00Z"),
             )
             .expect("verify");

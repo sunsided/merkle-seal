@@ -17,3 +17,7 @@ Made with OpenSSL on 2026-12-15. The keys are not kept.
   come from a responder that `ca.der` issued with EKU OCSPSigning;
   `no-eku` from one without that EKU; `foreign` from one that an
   unrelated CA issued.
+- `responder-revoked.crl`: revokes the OCSP responder certificate
+  (serial `5001`, keyCompromise), so its answers must be refused.
+- `expired-empty.crl`: an empty CRL from `ca.der` whose nextUpdate
+  (2026-06-01) has passed.

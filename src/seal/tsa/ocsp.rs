@@ -6,7 +6,8 @@
 //! 1. The response is `successful` and of type `id-pkix-ocsp-basic`.
 //! 2. The trust anchor signed it, or a responder certificate that the anchor
 //!    issued directly, that has the `OCSPSigning` extended key usage, that is
-//!    valid now, and that the cached CRL does not list.
+//!    valid now, and that a current cached CRL does not list. Without a current
+//!    CRL, a delegated responder is not trusted.
 //! 3. It carries the nonce of the request, so an old answer cannot be replayed.
 //! 4. It holds an entry for the certificate that the sealer asked about.
 //! 5. Its `thisUpdate` is not in the future.
@@ -87,6 +88,10 @@ pub struct Answer {
 
 impl Query {
     /// Builds the request for `tsa_cert_der`, which `anchor_der` issued.
+    ///
+    /// shortcut: the issuer key hash is that of the anchor, so a TSA under an
+    /// intermediate CA gets no matching entry (status unknown); pass the
+    /// intermediate as issuer when such a TSA is needed.
     ///
     /// ```text
     /// OCSPRequest ::= SEQUENCE { tbsRequest SEQUENCE {
@@ -410,11 +415,17 @@ fn check_signer(
             .is_ok();
 
         if authorized && super::token::signed_by(&responder, tbs, signature) {
-            if crl.is_some_and(|crl| crl.lists(cert_der)) {
-                return Err(invalid("the CRL revokes the responder certificate"));
-            }
+            // The responder certificate has no id-pkix-ocsp-nocheck, so its own status needs a
+            // current CRL. Without one, a revoked responder key could vouch for anything.
+            let crl = crl.filter(|c| c.is_current(now) && c.check_signed_by(anchor_der).is_ok());
 
-            return Ok(());
+            return match crl {
+                Some(crl) if !crl.lists(cert_der) => Ok(()),
+                Some(_) => Err(invalid("the CRL revokes the responder certificate")),
+                _ => Err(invalid(
+                    "no current CRL to check the delegated responder certificate",
+                )),
+            };
         }
     }
 
@@ -526,7 +537,7 @@ fn invalid(what: &str) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{CertStatus, Query};
+    use super::{CertStatus, Crl, Query};
     use crate::seal::Revocation;
     use rustls::pki_types::UnixTime;
 
@@ -569,7 +580,20 @@ mod tests {
 
     /// Verifies a test PKI answer.
     fn test_answer(answer: &[u8]) -> crate::Result<super::Answer> {
-        test_query().verify(answer, TEST_ROOT, None, at(NOW))
+        test_query().verify(answer, TEST_ROOT, Some(&test_crl()), at(NOW))
+    }
+
+    /// Returns a current CRL of the test PKI that lists nothing.
+    fn test_crl() -> Crl {
+        Crl::parse(include_bytes!(
+            "../../../tests/fixtures/test-pki/older-empty.crl"
+        ))
+        .expect("CRL")
+    }
+
+    /// Returns the freetsa CRL, current at the test times.
+    fn freetsa_crl() -> Crl {
+        Crl::parse(include_bytes!("../../../tests/fixtures/freetsa.crl")).expect("CRL")
     }
 
     /// Returns the revocation status of the test token for a test PKI answer.
@@ -626,12 +650,48 @@ mod tests {
     }
 
     #[test]
+    fn delegated_responder_needs_a_current_crl_that_does_not_list_it() {
+        let good = include_bytes!("../../../tests/fixtures/test-pki/ocsp-good.der");
+        let revoked = Crl::parse(include_bytes!(
+            "../../../tests/fixtures/test-pki/responder-revoked.crl"
+        ))
+        .expect("CRL");
+        let expired = Crl::parse(include_bytes!(
+            "../../../tests/fixtures/test-pki/expired-empty.crl"
+        ))
+        .expect("CRL");
+
+        for (name, crl, now, expected) in [
+            ("no CRL", None, NOW, "no current CRL"),
+            ("CRL out of date", Some(expired), NOW, "no current CRL"),
+            (
+                "CRL of another CA",
+                Some(freetsa_crl()),
+                NOW,
+                "no current CRL",
+            ),
+            (
+                "responder revoked",
+                Some(revoked),
+                NOW,
+                "revokes the responder",
+            ),
+        ] {
+            let error = test_query()
+                .verify(good, TEST_ROOT, crl.as_ref(), at(now))
+                .expect_err(name)
+                .to_string();
+            assert!(error.contains(expected), "{name}: {error}");
+        }
+    }
+
+    #[test]
     fn answers_for_another_request_are_refused() {
         let good = include_bytes!("../../../tests/fixtures/test-pki/ocsp-good.der");
         let cert = super::super::token::tests::certs_of(TEST_TSR).remove(0);
         let other_nonce = Query::new(&cert, TEST_ROOT, [8; 16]).expect("query");
         let error = other_nonce
-            .verify(good, TEST_ROOT, None, at(NOW))
+            .verify(good, TEST_ROOT, Some(&test_crl()), at(NOW))
             .expect_err("nonce")
             .to_string();
         assert!(error.contains("nonce"), "{error}");
@@ -643,7 +703,7 @@ mod tests {
             .issuer_name
             .clone_from(&test_query().issuer_name);
         let error = other_serial
-            .verify(good, TEST_ROOT, None, at(NOW))
+            .verify(good, TEST_ROOT, Some(&test_crl()), at(NOW))
             .expect_err("serial")
             .to_string();
         assert!(error.contains("no entry"), "{error}");
@@ -651,7 +711,12 @@ mod tests {
         // freetsa answered at 12:59:30; its responder certificate is valid since 2019.
         let error = Query::new(&tsa_cert(), ROOT, NONCE)
             .expect("query")
-            .verify(ANSWER, ROOT, None, at("2026-12-15T12:50:00Z"))
+            .verify(
+                ANSWER,
+                ROOT,
+                Some(&freetsa_crl()),
+                at("2026-12-15T12:50:00Z"),
+            )
             .expect_err("future thisUpdate")
             .to_string();
         assert!(error.contains("future"), "{error}");
@@ -662,7 +727,12 @@ mod tests {
         let gen_time = at("2026-12-15T12:52:15Z");
         let freetsa = Query::new(&tsa_cert(), ROOT, NONCE)
             .expect("query")
-            .verify(ANSWER, ROOT, None, at("2026-12-15T13:00:00Z"))
+            .verify(
+                ANSWER,
+                ROOT,
+                Some(&freetsa_crl()),
+                at("2026-12-15T13:00:00Z"),
+            )
             .expect("verify");
         assert!(matches!(
             super::status(Some(&freetsa), gen_time, at("2026-12-16T00:00:00Z")),
@@ -680,7 +750,12 @@ mod tests {
     fn freetsa_answer_verifies_and_says_good() {
         let query = Query::new(&tsa_cert(), ROOT, NONCE).expect("query");
         let answer = query
-            .verify(ANSWER, ROOT, None, at("2026-12-15T13:00:00Z"))
+            .verify(
+                ANSWER,
+                ROOT,
+                Some(&freetsa_crl()),
+                at("2026-12-15T13:00:00Z"),
+            )
             .expect("verify");
 
         assert_eq!(answer.status, CertStatus::Good);

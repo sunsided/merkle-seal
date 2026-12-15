@@ -361,7 +361,7 @@ supply a CRL with `Rfc3161::with_crl(bytes)`; `with_crl_url` sets another source
 A CRL is cached only when the pinned root signed it and it is not older (`thisUpdate`) than
 the cached one. So nobody on the HTTP path can swap a good CRL for garbage, or for an older one
 that hides a revocation, while the process runs. (Only CRLs that the root itself signs are
-accepted; a TSA under an intermediate CA gets status unknown.)
+accepted; a TSA under an intermediate CA gets status unknown, for OCSP as well.)
 
 **OCSP.** The sealer also asks the CA's responder (`FREETSA_OCSP_URL`, set or turn off with
 `with_ocsp_url`; the URL never comes from a certificate). It asks right after each seal, and
@@ -370,14 +370,17 @@ certificate. An answer counts only when:
 
 1. the response is successful and of type `id-pkix-ocsp-basic`;
 2. the pinned root signed it, or a responder certificate that the root issued directly, that
-   has the `OCSPSigning` extended key usage, is valid now, and is not on the cached CRL
-   (freetsa uses such a delegated responder);
+   has the `OCSPSigning` extended key usage, is valid now, and is not on a current cached CRL
+   from the root (freetsa uses such a delegated responder). Without a current CRL a delegated
+   responder is not trusted, because a revoked responder key could otherwise vouch for anything;
 3. it repeats the random 16-byte nonce of the request, so an old answer cannot be replayed;
 4. it has an entry for exactly the certificate asked about (issuer name hash, issuer key hash,
    serial);
 5. its `thisUpdate` is not in the future.
 
-freetsa's answers have no `nextUpdate`, so an answer counts for 2 hours. A revocation counts
+freetsa's answers have no `nextUpdate`, so an answer counts for 2 hours. A failed download or
+query is retried after an hour, not at every seal, so a blocked port 2560 costs one timeout per
+hour. A revocation counts
 for good, and a later "good" answer does not clear it.
 
 **Both together.** A revocation from either source that the token cannot outlive makes it
