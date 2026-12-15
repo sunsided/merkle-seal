@@ -56,11 +56,13 @@ cannot reveal that. Keep the latest signed tree head (`root.bin` + `sth.sig`, or
 signed size) outside the database — e.g. publish it, or let auditors pull it — and compare.
 Records appended after the last seal are only protected once sealed. A running instance
 checks every record of another instance before a seal can cover it: the envelope must
-decrypt under its DEK with the record AAD (index, time, kind), and the DEK ids must never go
-back along the log. Only a holder of the KEK can make such a record, so rows written straight
-into the database stop appends and seals, and the audit reports them. Two gaps remain: an
-attacker who holds the KEK, and rows written while no instance runs (`open` loads rows
-without these checks).
+decrypt under its DEK with the record AAD (index, time, kind), the operator must have signed
+the creation of that DEK, and the DEK ids must never go back along the log. The KEK public key
+alone can wrap a key, so the signature is what shows that the log made it; the log also never
+encrypts with a stored key whose signature does not verify. Only a holder of the signing key
+and the KEK can make such a record, so rows written straight into the database stop appends
+and seals, and the audit reports them. Two gaps remain: an attacker who holds both keys, and
+rows written while no instance runs (`open` loads rows without these checks).
 
 After a deleted record and a restart, `append` and `seal_now` fail (the record indexes have a
 gap): the log fails closed until an operator repairs it.
@@ -99,6 +101,7 @@ erDiagram
         BLOB kek_id "SHA-384 id of the wrapping KEK"
         TEXT erased_at "set by crypto-erasure"
         BLOB erase_sig "ML-DSA-65 over the erasure"
+        BLOB create_sig "ML-DSA-65 over the creation"
     }
     deks ||--o{ records : "encrypts (id in envelope + FK)"
     seals ||--o{ seal_proofs : "anchored by"
@@ -113,7 +116,10 @@ Records use envelope encryption with two key levels:
 - A **data key (DEK)**, a random AES-256 key, encrypts the records of one epoch. The log
   starts a new DEK after `DekPolicy::max_records` records or after `max_age`, whichever comes
   first (demo: 40 records or 10 minutes; default: 1024 records or one hour). A restart
-  continues the current DEK; all instances share it.
+  continues the current DEK; all instances share it. The operator signs each new DEK
+  (`create_sig`: ML-DSA-65 over its id, `created_at` and a SHA-384 commitment to the key
+  bytes, which survives a KEK re-wrap). Keys from before this signature are still read, but
+  the next append starts a new key.
 - The **key encryption key (KEK)**, the operator's ML-KEM-768 + X25519 key pair, wraps each
   DEK. Only the wrapped DEK is stored, in `deks`.
 
@@ -255,14 +261,15 @@ record 50.*
 
 What happens:
 
-1. Under the append lock, the log stops using the key. If it is the active DEK, the next
+1. Under the write lock, the log stops using the key. If it is the active DEK, the next
    append starts a new one.
 2. `deks.wrapped` is cleared, and `erased_at` is set together with `erase_sig`, the operator's
    **ML-DSA-65 signature** over the DEK id, the DEK's `created_at`, its `kek_id` and the
    erasure time. A signature from another log or for another key does not fit. The database runs with
    `PRAGMA secure_delete = ON` and then truncates its WAL. The log checks the checkpoint
    result: if a reader blocks it, `erase_dek` returns an error and you run it again.
-3. The log appends a `dek-erased` record, so the next seal timestamps the erasure.
+3. In the same transaction, the log appends a `dek-erased` record on a new key, so the next
+   seal timestamps the erasure, and the erased key is never the key of the last record.
 4. `decrypt` returns `Error::KeyErased(id)`. `Verification::dek_erased` is true, and
    `is_valid()` accepts the record when its leaf and seal check out.
 

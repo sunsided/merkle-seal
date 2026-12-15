@@ -381,3 +381,33 @@ async fn forged_seal_is_not_sent_again() {
         .expect("resubmit");
     assert_eq!(sent, 0);
 }
+
+#[tokio::test]
+async fn data_key_planted_in_the_database_is_not_used() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    append(&a, "a", 1).await;
+
+    // The KEK public key is enough to wrap a key, so anyone with database access can plant one.
+    let public = Keys::load(&dir.path().join("keys"))
+        .expect("keys")
+        .public()
+        .clone();
+    let (_known_to_attacker, wrapped) =
+        merkle_seal::crypto::dek::Dek::generate(2, &public).expect("generate");
+    sqlx::query("INSERT INTO deks (id, created_at, wrapped, kek_id) VALUES (2, ?, ?, ?)")
+        .bind(
+            time::OffsetDateTime::now_utc()
+                .format(&time::format_description::well_known::Rfc3339)
+                .expect("time"),
+        )
+        .bind(wrapped)
+        .bind(public.kek_id())
+        .execute(a.pool())
+        .await
+        .expect("plant");
+
+    let b = instance(dir.path()).await;
+    append(&b, "b", 1).await;
+    assert_ne!(b.verify_record(1).await.expect("verify").dek_id, Some(2));
+}

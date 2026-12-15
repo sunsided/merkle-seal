@@ -70,6 +70,54 @@ pub fn verify_with_public(
     )
 }
 
+/// Domain separation label of a key creation statement.
+const DEK_CREATION_LABEL: &[u8] = b"merkle-seal dek created v1";
+
+/// A key creation statement: the operator made this data key.
+///
+/// The KEK public key is enough to wrap a key, so only this signature
+/// shows that an instance of the log made it. The commitment binds the key
+/// bytes, so the statement stays valid when the KEK re-wraps the key.
+#[derive(Debug, Clone, Copy)]
+pub struct DekCreation<'a> {
+    /// Id of the data key.
+    pub dek_id: u64,
+    /// Creation time of the data key, from its `deks` row.
+    pub created_at: &'a str,
+    /// See [`super::dek::Dek::commitment`].
+    pub commitment: &'a [u8; 48],
+}
+
+impl DekCreation<'_> {
+    /// Builds the exact message that the operator signs.
+    fn message(&self) -> Vec<u8> {
+        let mut msg = DEK_CREATION_LABEL.to_vec();
+        msg.extend_from_slice(&self.dek_id.to_be_bytes());
+        crate::framing::put_bytes(&mut msg, self.created_at.as_bytes());
+        msg.extend_from_slice(self.commitment);
+
+        msg
+    }
+}
+
+/// Signs a key creation statement with the operator ML-DSA-65 key.
+#[must_use]
+pub fn sign_dek_creation(keys: &Keys, creation: &DekCreation<'_>) -> Vec<u8> {
+    let signature: Signature<MlDsa65> = keys.signing().sign(&creation.message());
+
+    signature.encode().to_vec()
+}
+
+/// Verifies a key creation statement with the operator key in `keys`.
+#[must_use]
+pub fn verify_dek_creation(keys: &Keys, creation: &DekCreation<'_>, signature: &[u8]) -> bool {
+    Signature::<MlDsa65>::try_from(signature).is_ok_and(|signature| {
+        keys.verifying()
+            .verify(&creation.message(), &signature)
+            .is_ok()
+    })
+}
+
 /// Domain separation label of an erasure statement.
 const ERASURE_LABEL: &[u8] = b"merkle-seal dek erased v2";
 

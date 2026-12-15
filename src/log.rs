@@ -149,27 +149,6 @@ struct CachedDek {
     wrapped: Vec<u8>,
 }
 
-/// The DEK that one append uses.
-enum ChosenDek {
-    /// A stored key that may encrypt one more record.
-    Stored(store::DekRow),
-    /// A new key, stored in the transaction of the append.
-    ///
-    /// It goes into the cache only after the commit: after a rollback,
-    /// another instance can store a different key with the same id.
-    New(CachedDek),
-}
-
-impl ChosenDek {
-    /// Returns the key id.
-    fn id(&self) -> u64 {
-        match self {
-            Self::Stored(row) => row.id,
-            Self::New(key) => key.dek.id(),
-        }
-    }
-}
-
 /// Handle to the audit log. Clones share the same log.
 #[derive(Clone)]
 pub struct AuditLog {
@@ -329,49 +308,72 @@ impl AuditLog {
         let mut chain = self.inner.chain.lock().await;
         let mut tx = store::begin_write(&self.inner.pool).await?;
         let caught_up = self.sync(&mut *tx, &mut chain).await?;
+        let (row, key) = self.write_record(&mut tx, &chain, kind, &plaintext).await?;
+        tx.commit().await?;
+        let record = self.add_committed(&mut chain, &row, key);
+        drop(chain);
 
+        for caught in caught_up {
+            self.emit(Event::Appended(caught));
+        }
+
+        self.emit(Event::Appended(record.clone()));
+
+        Ok(record)
+    }
+
+    /// Encrypts one record and inserts it in the transaction `tx`.
+    ///
+    /// The caller holds the chain lock and the write lock, and has caught
+    /// up. It commits, then calls [`AuditLog::add_committed`].
+    async fn write_record(
+        &self,
+        tx: &mut sqlx::SqliteConnection,
+        chain: &Chain,
+        kind: &str,
+        plaintext: &[u8],
+    ) -> Result<(RecordRow, CachedDek)> {
         let idx = chain.len();
         let created_at = not_before(now_rfc3339(), &chain.last_created_at)?;
-        let dek = self.dek_for_append(&mut tx, &chain, &created_at).await?;
-        let dek_id = dek.id();
-        let envelope = self.encrypt(&dek, &record_aad(idx, &created_at, kind), &plaintext)?;
+        let key = self.dek_for_append(tx, chain, &created_at).await?;
+        let envelope = key
+            .dek
+            .encrypt(&record_aad(idx, &created_at, kind), plaintext)?;
 
         let mut row = RecordRow {
             idx,
             created_at,
             kind: kind.to_owned(),
-            dek_id: Some(dek_id),
+            dek_id: Some(key.dek.id()),
             envelope,
             leaf_hash: Vec::new(),
         };
-        let leaf = leaf_of(&row);
-        row.leaf_hash = leaf.to_vec();
-
+        row.leaf_hash = leaf_of(&row).to_vec();
         store::insert_record(&mut *tx, &row).await?;
-        tx.commit().await?;
-        chain.push(&row, leaf);
 
-        if let ChosenDek::New(key) = dek {
-            *self.dek_cache() = Some(key);
-        }
+        Ok((row, key))
+    }
 
-        drop(chain);
+    /// Adds a committed record to the chain and keeps its DEK in the cache.
+    ///
+    /// A new DEK enters the cache only here, after the commit: after a
+    /// rollback, another instance can store a different key with the same id.
+    fn add_committed(&self, chain: &mut Chain, row: &RecordRow, key: CachedDek) -> Record {
+        let leaf = leaf_of(row);
+        chain.push(row, leaf);
+        *self.dek_cache() = Some(key);
 
-        for record in caught_up {
-            self.emit(Event::Appended(record));
-        }
-
-        let record = record_of(&row, leaf);
-        self.emit(Event::Appended(record.clone()));
-
-        Ok(record)
+        record_of(row, leaf)
     }
 
     /// Returns the DEK for the next record, and starts a new DEK when the policy says so.
     ///
     /// The caller holds the database write lock, so all instances share one
     /// key per epoch and epochs stay contiguous. A new DEK is stored in the
-    /// same transaction as the first record that uses it.
+    /// same transaction as the first record that uses it, with the operator
+    /// signature over its creation. A stored key is used only when that
+    /// signature verifies: the KEK public key alone can wrap a key, so a
+    /// key without it can come from anyone with write access.
     ///
     /// # Errors
     ///
@@ -382,7 +384,7 @@ impl AuditLog {
         tx: &mut sqlx::SqliteConnection,
         chain: &Chain,
         now: &str,
-    ) -> Result<ChosenDek> {
+    ) -> Result<CachedDek> {
         let own_kek = self.inner.keys.public().kek_id();
 
         if store::latest_live_kek_id(&mut *tx)
@@ -401,10 +403,17 @@ impl AuditLog {
             None => None,
         };
 
-        if let Some(key) = latest
-            && self.dek_is_usable(tx, &key, now).await?
+        if let Some(row) = latest
+            && self.dek_is_usable(tx, &row, now).await?
         {
-            return Ok(ChosenDek::Stored(key));
+            if let Some(key) = self.verified_key(&row) {
+                return Ok(key);
+            }
+
+            tracing::warn!(
+                dek_id = row.id,
+                "newest data key has no valid creation signature; starting a new one"
+            );
         }
 
         // Record headers count too: a deleted `deks` row must not hand its id to a new key.
@@ -414,10 +423,16 @@ impl AuditLog {
             .checked_add(1)
             .ok_or_else(|| Error::Format("DEK ids exhausted".into()))?;
         let (dek, wrapped) = Dek::generate(id, self.inner.keys.public())?;
-        store::insert_dek(&mut *tx, id, now, &wrapped, &own_kek).await?;
+        let creation = sth::DekCreation {
+            dek_id: id,
+            created_at: now,
+            commitment: dek.commitment(),
+        };
+        let signature = sth::sign_dek_creation(&self.inner.keys, &creation);
+        store::insert_dek(&mut *tx, id, now, &wrapped, &own_kek, &signature).await?;
         tracing::info!(dek_id = id, "started a new data key");
 
-        Ok(ChosenDek::New(CachedDek { dek, wrapped }))
+        Ok(CachedDek { dek, wrapped })
     }
 
     /// Returns true when `key` may encrypt one more record under the policy.
@@ -434,30 +449,38 @@ impl AuditLog {
         Ok(fresh && store::records_of_dek(&mut *tx, key.id).await? < policy.max_records)
     }
 
-    /// Encrypts one payload with the chosen DEK. A stored key comes from the cache, or is unwrapped.
-    fn encrypt(&self, dek: &ChosenDek, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
-        let row = match dek {
-            ChosenDek::New(key) => return key.dek.encrypt(aad, plaintext),
-            ChosenDek::Stored(row) => row,
-        };
-        let mut cache = self.dek_cache();
-        let hit = cache
-            .as_ref()
-            .is_some_and(|c| c.dek.id() == row.id && c.wrapped == row.wrapped);
-
-        if !hit {
-            let dek = Dek::unwrap(row.id, &self.inner.keys, &row.wrapped)?;
-            *cache = Some(CachedDek {
-                dek,
-                wrapped: row.wrapped.clone(),
-            });
+    /// Returns the stored key unwrapped, when its creation signature verifies.
+    ///
+    /// The key comes from the cache when the cache holds the same id and
+    /// wrapped bytes; the cache holds only verified keys. It leaves the
+    /// cache until [`AuditLog::add_committed`] puts it back.
+    fn verified_key(&self, row: &store::DekRow) -> Option<CachedDek> {
+        if let Some(cached) = self.dek_cache().take()
+            && cached.dek.id() == row.id
+            && cached.wrapped == row.wrapped
+        {
+            return Some(cached);
         }
 
-        cache
-            .as_ref()
-            .expect("cache holds the key: set above on a miss")
-            .dek
-            .encrypt(aad, plaintext)
+        let dek = Dek::unwrap(row.id, &self.inner.keys, &row.wrapped).ok()?;
+
+        self.dek_is_signed(&dek, row).then(|| CachedDek {
+            dek,
+            wrapped: row.wrapped.clone(),
+        })
+    }
+
+    /// Returns true when the operator signature over the creation of `dek` verifies.
+    fn dek_is_signed(&self, dek: &Dek, row: &store::DekRow) -> bool {
+        let creation = sth::DekCreation {
+            dek_id: row.id,
+            created_at: &row.created_at,
+            commitment: dek.commitment(),
+        };
+
+        row.create_sig
+            .as_deref()
+            .is_some_and(|sig| sth::verify_dek_creation(&self.inner.keys, &creation, sig))
     }
 
     /// Locks the DEK cache.
@@ -507,34 +530,63 @@ impl AuditLog {
 
     /// Checks that an instance with the keys of this log wrote `row`, before a seal can cover it.
     ///
-    /// The AES-GCM tag under the DEK of the record, with the record AAD
-    /// (index, time, kind), shows this: only a holder of the KEK can make
-    /// it. A record of an erased key cannot decrypt. So the key ids must
-    /// never go back along the log: an append always uses the newest key,
-    /// and the record after an erasure uses a new one.
+    /// The record must decrypt under its DEK with the record AAD (index,
+    /// time, kind), and the operator must have signed the creation of that
+    /// DEK: only an instance with the signing key and the KEK can make such
+    /// a record. A record of an erased key cannot decrypt; the erasure must
+    /// carry the operator signature. Key ids never go back along the log: an
+    /// append always uses the newest key, and the erasure stores its
+    /// `dek-erased` record on a new key in the same transaction. So a copied
+    /// row of an erased key cannot follow the last record.
     ///
     /// # Errors
     ///
-    /// Returns [`Error::Format`] when the key id is older than that of the
-    /// record before, or the envelope does not decrypt for another reason
-    /// than an erased key.
+    /// Returns [`Error::Format`] when one of these checks fails.
     async fn check_written_by_log(&self, row: &RecordRow, chain: &Chain) -> Result<()> {
         let key = dek::key_id(&row.envelope)?;
+        let unauthored = |why: String| {
+            Error::Format(format!(
+                "record {}: no instance of this log wrote it ({why})",
+                row.idx
+            ))
+        };
 
         if key < chain.last_dek {
-            return Err(Error::Format(format!(
-                "record {}: data key {key} is older than key {} of the record before",
-                row.idx, chain.last_dek
+            return Err(unauthored(format!(
+                "data key {key} is older than key {} of the record before",
+                chain.last_dek
             )));
         }
 
-        match self.decrypt_row(row).await {
-            Ok(_) | Err(Error::KeyErased(_)) => Ok(()),
-            Err(e) => Err(Error::Format(format!(
-                "record {}: no instance of this log wrote it ({e})",
-                row.idx
-            ))),
+        let stored = store::dek(&self.inner.pool, key)
+            .await?
+            .ok_or_else(|| unauthored(format!("data key {key} is missing")))?;
+
+        if stored.erased_at.is_some() {
+            return if crate::keyring::is_signed_erasure(&self.inner.keys, &stored) {
+                Ok(())
+            } else {
+                Err(unauthored(format!(
+                    "erasure of data key {key} is not signed"
+                )))
+            };
         }
+
+        let dek = Dek::unwrap(key, &self.inner.keys, &stored.wrapped)
+            .map_err(|e| unauthored(e.to_string()))?;
+
+        if !self.dek_is_signed(&dek, &stored) {
+            return Err(unauthored(format!(
+                "data key {key} has no valid creation signature"
+            )));
+        }
+
+        dek.decrypt(
+            &record_aad(row.idx, &row.created_at, &row.kind),
+            &row.envelope,
+        )
+        .map(|_| ())
+        .map_err(|e| unauthored(e.to_string()))
     }
 
     /// Locks the chain and catches it up with the database.
@@ -614,38 +666,45 @@ impl AuditLog {
     /// bytes can remain in the WAL: call `erase_dek` again.
     pub async fn erase_dek(&self, id: u64) -> Result<bool> {
         // Hold the write lock, so no append of any instance uses the key while it goes away.
-        // Other instances see `erased_at` in their next append and start a new key.
-        let chain = self.inner.chain.lock().await;
+        // The `dek-erased` record goes into the same transaction: the erased key is then
+        // never the key of the last record, which `check_written_by_log` relies on.
+        let mut chain = self.inner.chain.lock().await;
         let mut tx = store::begin_write(&self.inner.pool).await?;
-        let erased = self.erase_locked(&mut tx, id).await?;
+        let caught_up = self.sync(&mut *tx, &mut chain).await?;
+        let Some(erased_at) = self.erase_locked(&mut tx, id).await? else {
+            // End the transaction first: an open one blocks the WAL checkpoint.
+            tx.rollback().await?;
+            drop(chain);
+            self.emit_all(caught_up);
+            // A second call after a blocked flush lands here and retries the flush.
+            store::flush_wal(&self.inner.pool).await?;
+
+            return Ok(false);
+        };
+        let payload =
+            serde_json::to_vec(&serde_json::json!({ "dek_id": id, "erased_at": erased_at }))?;
+        let (row, key) = self
+            .write_record(&mut tx, &chain, "dek-erased", &payload)
+            .await?;
         tx.commit().await?;
-
-        if self.dek_cache().as_ref().is_some_and(|c| c.dek.id() == id) {
-            *self.dek_cache() = None;
-        }
-
+        let record = self.add_committed(&mut chain, &row, key);
         drop(chain);
 
-        // Append before the flush, so a blocked flush cannot drop the audit record,
-        // and flush even when the append fails, so no key bytes stay in the WAL.
-        let appended = match &erased {
-            Some(erased_at) => {
-                tracing::warn!(dek_id = id, "crypto-erased a data key");
-                self.append(
-                    "dek-erased",
-                    &serde_json::json!({ "dek_id": id, "erased_at": erased_at }),
-                )
-                .await
-                .map(|_| ())
-            }
-            None => Ok(()),
-        };
-        let flushed = store::flush_wal(&self.inner.pool).await;
+        tracing::warn!(dek_id = id, "crypto-erased a data key");
+        self.emit_all(caught_up);
+        self.emit(Event::Appended(record));
 
-        appended?;
-        flushed?;
+        // Flush, so this file keeps no copy of the wrapped key in the WAL.
+        store::flush_wal(&self.inner.pool).await?;
 
-        Ok(erased.is_some())
+        Ok(true)
+    }
+
+    /// Sends an `appended` event for each record.
+    fn emit_all(&self, records: Vec<Record>) {
+        for record in records {
+            self.emit(Event::Appended(record));
+        }
     }
 
     /// Signs and stores the erasure of key `id`. The caller holds the write lock.

@@ -386,6 +386,9 @@ pub struct DekRow {
     pub erased_at: Option<String>,
     /// Operator ML-DSA-65 signature over the erasure, see [`crate::crypto::sth::sign_erasure`].
     pub erase_sig: Option<Vec<u8>>,
+    /// Operator ML-DSA-65 signature over the creation, see
+    /// [`crate::crypto::sth::sign_dek_creation`]. `None` for keys from before migration 0004.
+    pub create_sig: Option<Vec<u8>>,
 }
 
 /// Inserts a KEK-wrapped data key.
@@ -395,14 +398,18 @@ pub(crate) async fn insert_dek(
     created_at: &str,
     wrapped: &[u8],
     kek_id: &[u8],
+    create_sig: &[u8],
 ) -> Result<()> {
-    sqlx::query("INSERT INTO deks (id, created_at, wrapped, kek_id) VALUES (?, ?, ?, ?)")
-        .bind(to_i64(id)?)
-        .bind(created_at)
-        .bind(wrapped)
-        .bind(kek_id)
-        .execute(db)
-        .await?;
+    sqlx::query(
+        "INSERT INTO deks (id, created_at, wrapped, kek_id, create_sig) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(to_i64(id)?)
+    .bind(created_at)
+    .bind(wrapped)
+    .bind(kek_id)
+    .bind(create_sig)
+    .execute(db)
+    .await?;
 
     Ok(())
 }
@@ -410,7 +417,7 @@ pub(crate) async fn insert_dek(
 /// Loads the data key `id`.
 pub(crate) async fn dek(db: impl SqliteExecutor<'_>, id: u64) -> Result<Option<DekRow>> {
     sqlx::query(
-        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig FROM deks WHERE id = ?",
+        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig, create_sig FROM deks WHERE id = ?",
     )
     .bind(to_i64(id)?)
     .fetch_optional(db)
@@ -427,7 +434,7 @@ pub(crate) async fn dek(db: impl SqliteExecutor<'_>, id: u64) -> Result<Option<D
 /// Returns [`Error::Db`] when the query fails.
 pub async fn deks(pool: &SqlitePool) -> Result<Vec<DekRow>> {
     sqlx::query(
-        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig FROM deks ORDER BY id",
+        "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig, create_sig FROM deks ORDER BY id",
     )
     .fetch_all(pool)
     .await?
@@ -445,6 +452,7 @@ fn dek_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DekRow> {
         kek_id: row.try_get("kek_id")?,
         erased_at: row.try_get("erased_at")?,
         erase_sig: row.try_get("erase_sig")?,
+        create_sig: row.try_get("create_sig")?,
     })
 }
 

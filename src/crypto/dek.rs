@@ -32,6 +32,9 @@ const HEADER_LEN: usize = 1 + 8;
 /// Length of the AES-GCM tag in bytes.
 const TAG_LEN: usize = 16;
 
+/// Domain separation label for the commitment to a DEK.
+const COMMITMENT_LABEL: &[u8] = b"merkle-seal dek commitment v1";
+
 /// Domain separation label for the KEK wrap of a DEK.
 const WRAP_LABEL: &[u8] = b"merkle-seal dek v1";
 
@@ -41,6 +44,8 @@ pub struct Dek {
     id: u64,
     /// The AES-256-GCM key.
     key: LessSafeKey,
+    /// SHA-384 commitment to the key bytes, see [`Dek::commitment`].
+    commitment: [u8; 48],
 }
 
 impl Dek {
@@ -93,6 +98,15 @@ impl Dek {
     #[must_use]
     pub fn id(&self) -> u64 {
         self.id
+    }
+
+    /// Returns the SHA-384 commitment to the id and the key bytes.
+    ///
+    /// The operator signs it when the key is created. It does not change
+    /// when the KEK re-wraps the key, and it does not reveal the key.
+    #[must_use]
+    pub fn commitment(&self) -> &[u8; 48] {
+        &self.commitment
     }
 
     /// Encrypts `plaintext` for the record that `aad` describes.
@@ -149,10 +163,20 @@ impl Dek {
     /// Builds a key from raw bytes.
     fn from_raw(id: u64, raw: &[u8]) -> Result<Self> {
         let key = UnboundKey::new(&AES_256_GCM, raw).map_err(|_| Error::Crypto("DEK length"))?;
+        let mut ctx = aws_lc_rs::digest::Context::new(&aws_lc_rs::digest::SHA384);
+        ctx.update(COMMITMENT_LABEL);
+        ctx.update(&id.to_be_bytes());
+        ctx.update(raw);
+        let commitment = ctx
+            .finish()
+            .as_ref()
+            .try_into()
+            .expect("SHA-384 digest is 48 bytes");
 
         Ok(Self {
             id,
             key: LessSafeKey::new(key),
+            commitment,
         })
     }
 }
