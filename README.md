@@ -194,7 +194,7 @@ as its `deks` row and the KEK exist. The two operations below change exactly one
 
 ### KEK rotation (re-wrap)
 
-Replaces the KEK and keeps every record readable. Use it on a schedule, when staff with key
+Replaces the KEK and keeps every record readable. Stop all instances first. Use it on a schedule, when staff with key
 access leave, or when you move the KEK into an HSM.
 
 ```sh
@@ -287,6 +287,41 @@ assert!(log.verify_record(0).await?.is_valid());
 
 Also: `decrypt`, `seal_now`, `inclusion`, `consistency`, `audit`, `snapshot`,
 `seal_artifact`, `subscribe` (events: `appended`, `sealed`, `seal_updated`, `tamper_detected`).
+
+## Several instances
+
+Several processes can write to one log at the same time, for example several replicas of a
+service. The database decides the order of records, not a process:
+
+- **One write lock.** Every append, seal and crypto-erasure runs in a transaction that takes the
+  database write lock first (`BEGIN IMMEDIATE` on SQLite; `pg_advisory_xact_lock` would take
+  this role on PostgreSQL). Writers of all instances queue on it (busy timeout 30 s).
+- **Catch up first.** Under the lock, an instance reads the records it has not seen yet, checks
+  that their indexes have no gap, and adds their leaves. Only then does it take the next index,
+  or sign a tree head. So no two instances use the same index, and every seal covers the
+  records of all instances. Reads (`verify_record`, proofs, `snapshot`, `audit`) catch up too,
+  and the instance sends `appended` events for the records of the others.
+- **One key per epoch.** The DEK rotation check reads the latest key and its record count from
+  the database under the lock, so all instances share each key and epochs stay contiguous (as
+  `keyctl list` shows). A key that another instance erased is never used again.
+- **One seal per size.** A seal is stored only when the tree grew past the largest stored seal.
+  The sealer loop takes its timing from the last stored seal, so N instances do not seal N times
+  as often. The external timestamp calls run after the commit, outside the lock.
+- **Time never goes back.** `created_at` is `max(now, previous record)`, so clock differences
+  between hosts cannot make the log run backwards. The audit reports any record whose
+  `created_at` is earlier than its predecessor's (for example a row written past the library).
+  Event times inside the payload are data: the log keeps them intact but cannot make them true.
+
+What every instance needs:
+
+- **The same keys directory**: the ML-DSA signing key (all seals verify with one public key) and
+  the KEK (every instance unwraps the shared DEKs). Create it once before the instances start;
+  two instances that start without keys would each generate their own.
+- **All instances stopped for `keyctl rotate-kek`**, which swaps the key files.
+
+With SQLite, "several instances" means several processes on one host. For several servers, put
+the store on a server database; the logic above does not depend on the backend, but this crate
+ships the SQLite store only. Not covered: per-instance signing keys and leader election.
 
 ## Live demo
 
@@ -420,7 +455,9 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 - Bitcoin attestations are not checked against block headers (use `ots verify`).
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.
-- One `AuditLog` per database (single writer).
+- Several instances need one database they can all lock: with SQLite that means processes on one
+  host (not a network file system). Separate servers need a server database (see
+  [Several instances](#several-instances)).
 - Crypto-erasure works per DEK epoch, and does not reach backups (see [Key lifecycle](#key-lifecycle)).
 - Unwrapped keys are not zeroized in memory.
 - Databases from before DEK support (envelope v1) do not open; reset them (`task demo:reset`).

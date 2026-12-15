@@ -172,26 +172,26 @@ async fn dek_count(log: &AuditLog) -> i64 {
 }
 
 #[tokio::test]
-async fn data_keys_rotate_per_epoch_and_on_restart() {
+async fn data_keys_rotate_per_epoch_and_continue_after_restart() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log = open(dir.path()).await;
     append(&log, 7).await;
     assert_eq!(dek_count(&log).await, 3);
     drop(log);
 
+    // The epoch is shared by all instances, so a restart continues key 3.
     let log = open(dir.path()).await;
-    append(&log, 1).await;
+    append(&log, 3).await;
     assert_eq!(dek_count(&log).await, 4);
     log.seal_now().await.expect("seal");
 
-    // Three records per key, then a new key after the restart.
-    for (idx, dek_id) in (0..).zip([1, 1, 1, 2, 2, 2, 3, 4]) {
+    for (idx, dek_id) in (0..).zip([1, 1, 1, 2, 2, 2, 3, 3, 3, 4]) {
         let v = log.verify_record(idx).await.expect("verify");
         assert!(v.is_valid(), "record {idx}");
         assert_eq!(v.dek_id, Some(dek_id), "record {idx}");
         assert_eq!(
             log.decrypt(idx).await.expect("decrypt")["i"],
-            json!(idx % 7)
+            json!(if idx < 7 { idx } else { idx - 7 })
         );
     }
 }

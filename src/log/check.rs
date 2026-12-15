@@ -29,8 +29,8 @@ impl AuditLog {
         let leaf = leaf_of(&row);
 
         let leaf_matches = {
-            let leaves = self.inner.leaves.lock().await;
-            usize::try_from(idx).ok().and_then(|i| leaves.get(i)) == Some(&leaf)
+            let chain = self.synced_chain().await;
+            usize::try_from(idx).ok().and_then(|i| chain.leaves.get(i)) == Some(&leaf)
         };
         let decrypted = self.decrypt_row(&row).await;
         let decrypts = decrypted.is_ok();
@@ -102,11 +102,25 @@ impl AuditLog {
     ///
     /// Panics only when the log holds more than `u64::MAX` records, which cannot happen.
     pub async fn audit(&self) -> Result<AuditReport> {
-        let fresh = self.fresh_leaves(None).await?;
+        // Order matters with several writers: seals first, then catch up, then re-hash
+        // exactly that many records. Every seal then covers records that the check sees.
         let seals = store::seals(&self.inner.pool).await?;
         let proofs = store::proofs(&self.inner.pool, false).await?;
+        let size = self.synced_chain().await.len();
+        let fresh = self.fresh_leaves(Some(size)).await?;
 
-        let mut problems = self.compare_with_memory(&fresh).await;
+        let mut problems = self.compare_with_memory(&fresh, size).await;
+        problems.extend(
+            store::created_at_regressions(&self.inner.pool, size)
+                .await?
+                .into_iter()
+                .map(|idx| {
+                    format!(
+                        "record {idx}: created_at is earlier than in record {}",
+                        idx - 1
+                    )
+                }),
+        );
         problems.extend(self.keyring_problems().await?);
         problems.extend(self.dek_reference_problems().await?);
 
@@ -205,21 +219,23 @@ impl AuditLog {
     }
 
     /// Lists records whose current hash differs from the in-memory leaf.
-    async fn compare_with_memory(&self, fresh: &[Hash]) -> Vec<String> {
-        let leaves = self.inner.leaves.lock().await;
+    ///
+    /// `size` is the number of records that the log held when `fresh` was
+    /// read; fewer fresh leaves mean deleted rows.
+    async fn compare_with_memory(&self, fresh: &[Hash], size: u64) -> Vec<String> {
+        let chain = self.inner.chain.lock().await;
         let mut problems: Vec<String> = fresh
             .iter()
-            .zip(leaves.iter())
+            .zip(chain.leaves.iter())
             .enumerate()
             .filter(|(_, (now, then))| now != then)
             .map(|(i, _)| format!("record {i} changed after it was loaded"))
             .collect();
 
-        if fresh.len() != leaves.len() {
+        if u64::try_from(fresh.len()).ok() != Some(size) {
             problems.push(format!(
-                "database has {} records, the log holds {}",
-                fresh.len(),
-                leaves.len()
+                "database has {} records, the log holds {size}",
+                fresh.len()
             ));
         }
 

@@ -6,7 +6,7 @@
 use std::str::FromStr as _;
 
 use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions};
-use sqlx::{Row as _, SqlitePool};
+use sqlx::{Row as _, Sqlite, SqliteExecutor, SqlitePool, Transaction};
 
 use crate::seal::{Attestation, Status};
 use crate::{Error, Result};
@@ -76,10 +76,35 @@ pub async fn connect(url: &str) -> Result<SqlitePool> {
         .journal_mode(SqliteJournalMode::Wal)
         // Crypto-erasure must not leave the old wrapped key in free pages.
         .pragma("secure_delete", "ON")
-        .foreign_keys(true);
+        .foreign_keys(true)
+        // Writers of all instances queue on the database write lock (see `begin_write`).
+        .busy_timeout(BUSY_TIMEOUT);
+
+    // Two instances that start on a new database at the same time race: the switch to
+    // WAL needs a lock that SQLite does not wait for, and SQLite migrations take no lock.
+    // Each migration is one transaction, so another attempt is safe.
+    let mut attempt = 1;
+    loop {
+        match open_and_migrate(&options).await {
+            Ok(pool) => return Ok(pool),
+            Err(e) if attempt < CONNECT_ATTEMPTS => {
+                tracing::warn!(attempt, error = %e, "database not ready; trying again");
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+                attempt += 1;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// Attempts that [`connect`] makes before it gives up.
+const CONNECT_ATTEMPTS: u32 = 10;
+
+/// Opens the pool and applies the migrations.
+async fn open_and_migrate(options: &SqliteConnectOptions) -> Result<SqlitePool> {
     let pool = SqlitePoolOptions::new()
         .max_connections(4)
-        .connect_with(options)
+        .connect_with(options.clone())
         .await?;
 
     sqlx::migrate!("./migrations").run(&pool).await?;
@@ -87,8 +112,28 @@ pub async fn connect(url: &str) -> Result<SqlitePool> {
     Ok(pool)
 }
 
+/// Time that a writer waits for the database write lock before it fails.
+const BUSY_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Starts a transaction that holds the database write lock from its start.
+///
+/// All instances that share the database serialize their appends, seals
+/// and erasures on this lock, so the database, not a process, decides the
+/// order of records. A deferred transaction would read first and could fail
+/// with `SQLITE_BUSY` when it then writes; `BEGIN IMMEDIATE` waits instead.
+///
+/// On PostgreSQL the same role falls to `SELECT pg_advisory_xact_lock(...)`
+/// as the first statement of the transaction.
+///
+/// # Errors
+///
+/// Returns [`Error::Db`] when the lock is not free within the busy timeout.
+pub(crate) async fn begin_write(pool: &SqlitePool) -> Result<Transaction<'static, Sqlite>> {
+    Ok(pool.begin_with("BEGIN IMMEDIATE").await?)
+}
+
 /// Inserts one record.
-pub(crate) async fn insert_record(pool: &SqlitePool, row: &RecordRow) -> Result<()> {
+pub(crate) async fn insert_record(db: impl SqliteExecutor<'_>, row: &RecordRow) -> Result<()> {
     sqlx::query(
         "INSERT INTO records (idx, created_at, kind, envelope, leaf_hash, dek_id) \
          VALUES (?, ?, ?, ?, ?, ?)",
@@ -99,7 +144,7 @@ pub(crate) async fn insert_record(pool: &SqlitePool, row: &RecordRow) -> Result<
     .bind(&row.envelope)
     .bind(&row.leaf_hash)
     .bind(row.dek_id.map(to_i64).transpose()?)
-    .execute(pool)
+    .execute(db)
     .await?;
 
     Ok(())
@@ -118,6 +163,42 @@ pub(crate) async fn records(pool: &SqlitePool, limit: Option<u64>) -> Result<Vec
     .iter()
     .map(record_from_row)
     .collect()
+}
+
+/// Loads the records with `idx >= from`, in log order.
+pub(crate) async fn records_from(db: impl SqliteExecutor<'_>, from: u64) -> Result<Vec<RecordRow>> {
+    sqlx::query(
+        "SELECT idx, created_at, kind, envelope, leaf_hash, dek_id FROM records WHERE idx >= ? ORDER BY idx",
+    )
+    .bind(to_i64(from)?)
+    .fetch_all(db)
+    .await?
+    .iter()
+    .map(record_from_row)
+    .collect()
+}
+
+/// Returns the number of records that name data key `id` in `records.dek_id`.
+pub(crate) async fn records_of_dek(db: impl SqliteExecutor<'_>, id: u64) -> Result<u64> {
+    let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM records WHERE dek_id = ?")
+        .bind(to_i64(id)?)
+        .fetch_one(db)
+        .await?;
+
+    to_u64(count)
+}
+
+/// Returns the indexes `idx < limit` whose `created_at` is earlier than that of the record before.
+pub(crate) async fn created_at_regressions(pool: &SqlitePool, limit: u64) -> Result<Vec<u64>> {
+    let rows: Vec<i64> = sqlx::query_scalar(
+        "SELECT cur.idx FROM records cur JOIN records prev ON prev.idx = cur.idx - 1 \
+         WHERE cur.created_at < prev.created_at AND cur.idx < ? ORDER BY cur.idx",
+    )
+    .bind(to_i64(limit)?)
+    .fetch_all(pool)
+    .await?;
+
+    rows.into_iter().map(to_u64).collect()
 }
 
 /// Loads one record.
@@ -150,7 +231,7 @@ fn record_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<RecordRow> {
 
 /// Inserts a signed tree head and returns its id.
 pub(crate) async fn insert_seal(
-    pool: &SqlitePool,
+    db: impl SqliteExecutor<'_>,
     tree_size: u64,
     root: &[u8],
     created_at: &str,
@@ -163,11 +244,25 @@ pub(crate) async fn insert_seal(
     .bind(root)
     .bind(created_at)
     .bind(sth_sig)
-    .fetch_one(pool)
+    .fetch_one(db)
     .await?
     .try_get("id")?;
 
     Ok(id)
+}
+
+/// Returns the tree size and creation time of the largest seal, or `None` without seals.
+pub(crate) async fn last_seal(db: impl SqliteExecutor<'_>) -> Result<Option<(u64, String)>> {
+    sqlx::query("SELECT tree_size, created_at FROM seals ORDER BY tree_size DESC LIMIT 1")
+        .fetch_optional(db)
+        .await?
+        .map(|row| {
+            Ok((
+                to_u64(row.try_get("tree_size")?)?,
+                row.try_get("created_at")?,
+            ))
+        })
+        .transpose()
 }
 
 /// Loads all signed tree heads, ordered by tree size.
@@ -255,7 +350,7 @@ pub struct DekRow {
 
 /// Inserts a KEK-wrapped data key.
 pub(crate) async fn insert_dek(
-    pool: &SqlitePool,
+    db: impl SqliteExecutor<'_>,
     id: u64,
     created_at: &str,
     wrapped: &[u8],
@@ -266,19 +361,19 @@ pub(crate) async fn insert_dek(
         .bind(created_at)
         .bind(wrapped)
         .bind(kek_id)
-        .execute(pool)
+        .execute(db)
         .await?;
 
     Ok(())
 }
 
 /// Loads the data key `id`.
-pub(crate) async fn dek(pool: &SqlitePool, id: u64) -> Result<Option<DekRow>> {
+pub(crate) async fn dek(db: impl SqliteExecutor<'_>, id: u64) -> Result<Option<DekRow>> {
     sqlx::query(
         "SELECT id, created_at, wrapped, kek_id, erased_at, erase_sig FROM deks WHERE id = ?",
     )
     .bind(to_i64(id)?)
-    .fetch_optional(pool)
+    .fetch_optional(db)
     .await?
     .as_ref()
     .map(dek_from_row)
@@ -314,9 +409,9 @@ fn dek_from_row(row: &sqlx::sqlite::SqliteRow) -> Result<DekRow> {
 }
 
 /// Returns the highest data key id, or `None` when no key exists.
-pub(crate) async fn max_dek_id(pool: &SqlitePool) -> Result<Option<u64>> {
+pub(crate) async fn max_dek_id(db: impl SqliteExecutor<'_>) -> Result<Option<u64>> {
     let id: Option<i64> = sqlx::query_scalar("SELECT MAX(id) FROM deks")
-        .fetch_one(pool)
+        .fetch_one(db)
         .await?;
 
     id.map(to_u64).transpose()
@@ -419,7 +514,7 @@ pub(crate) async fn replace_wraps(
 /// Returns false when no such key exists or it was erased already. The
 /// caller flushes the WAL with [`flush_wal`] afterwards.
 pub(crate) async fn erase_dek(
-    pool: &SqlitePool,
+    db: impl SqliteExecutor<'_>,
     id: u64,
     erased_at: &str,
     erase_sig: &[u8],
@@ -431,7 +526,7 @@ pub(crate) async fn erase_dek(
     .bind(erased_at)
     .bind(erase_sig)
     .bind(to_i64(id)?)
-    .execute(pool)
+    .execute(db)
     .await?
     .rows_affected();
 
