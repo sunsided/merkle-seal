@@ -20,12 +20,14 @@
 //! certificate expires (that needs an evidence record, RFC 4998).
 
 use aws_lc_rs::digest;
-use rustls::pki_types::{CertificateDer, UnixTime};
+use rustls::pki_types::{CertificateDer, TrustAnchor, UnixTime};
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use webpki::{EndEntityCert, KeyUsage, anchor_from_trusted_cert};
 
+use super::crl::{self, Crl};
 use super::der::{self, Reader};
+use crate::seal::Revocation;
 use crate::{Error, Result};
 
 /// OID `id-ct-TSTInfo` (1.2.840.113549.1.9.16.1.4), DER contents.
@@ -45,7 +47,7 @@ const SIGNING_CERT_V2_OID: &[u8] = &[
 ];
 
 /// OID `id-kp-timeStamping` (1.3.6.1.5.5.7.3.8), DER contents.
-const TIME_STAMPING_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08];
+pub(super) const TIME_STAMPING_OID: &[u8] = &[0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x08];
 
 /// OID prefix of the SHA-2 family (2.16.840.1.101.3.4.2), DER contents.
 const SHA2_OID_PREFIX: &[u8] = &[0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02];
@@ -73,7 +75,15 @@ struct SignedData<'a> {
 /// # Errors
 ///
 /// Returns [`Error::Format`] with the first failed check.
-pub(super) fn verify(signed_data: Reader<'_>, anchor_der: &[u8], gen_time: &str) -> Result<()> {
+///
+/// After the chain, it checks revocation with `crl`; see [`crl::status`].
+pub(super) fn verify(
+    signed_data: Reader<'_>,
+    anchor_der: &[u8],
+    gen_time: &str,
+    crl: Option<&Crl>,
+    now: UnixTime,
+) -> Result<Revocation> {
     let token = SignedData::parse(signed_data)?;
     let cert_hash = token.check_attributes()?;
     let cert_der = token.signer_cert(&cert_hash)?;
@@ -85,7 +95,21 @@ pub(super) fn verify(signed_data: Reader<'_>, anchor_der: &[u8], gen_time: &str)
         &token.signed_attrs_for_signature(),
         token.signature,
     )?;
-    verify_chain(&tsa_cert, &token.certs, anchor_der, gen_time)
+    let gen_time = unix_time(gen_time)?;
+    verify_chain(&tsa_cert, &token.certs, anchor_der, gen_time)?;
+
+    let anchor_cert = CertificateDer::from(anchor_der);
+    let anchors = [anchor(&anchor_cert)?];
+
+    crl::status(
+        &tsa_cert,
+        &cert_der,
+        &chain(&token.certs),
+        &anchors,
+        gen_time,
+        crl,
+        now,
+    )
 }
 
 impl<'a> SignedData<'a> {
@@ -263,26 +287,32 @@ fn verify_chain(
     signer: &EndEntityCert<'_>,
     certs: &[&[u8]],
     anchor_der: &[u8],
-    gen_time: &str,
+    gen_time: UnixTime,
 ) -> Result<()> {
     let anchor_cert = CertificateDer::from(anchor_der);
-    let anchor = anchor_from_trusted_cert(&anchor_cert)
-        .map_err(|e| invalid(&format!("pinned TSA root: {e}")))?;
-    let intermediates: Vec<CertificateDer<'_>> =
-        certs.iter().map(|c| CertificateDer::from(*c)).collect();
 
     signer
         .verify_for_usage(
             webpki::ALL_VERIFICATION_ALGS,
-            &[anchor],
-            &intermediates,
-            unix_time(gen_time)?,
+            &[anchor(&anchor_cert)?],
+            &chain(certs),
+            gen_time,
             KeyUsage::required(TIME_STAMPING_OID),
             None,
             None,
         )
         .map(|_| ())
         .map_err(|e| invalid(&format!("TSA certificate chain: {e}")))
+}
+
+/// Turns the pinned root into a webpki trust anchor.
+fn anchor<'a>(anchor_cert: &'a CertificateDer<'a>) -> Result<TrustAnchor<'a>> {
+    anchor_from_trusted_cert(anchor_cert).map_err(|e| invalid(&format!("pinned TSA root: {e}")))
+}
+
+/// Wraps the token's certificates for webpki, which picks the intermediates it needs.
+fn chain<'a>(certs: &[&'a [u8]]) -> Vec<CertificateDer<'a>> {
+    certs.iter().map(|c| CertificateDer::from(*c)).collect()
 }
 
 /// Converts an RFC 3339 time to [`UnixTime`].
@@ -314,9 +344,105 @@ fn invalid(what: &str) -> Error {
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::verify_chain;
-    use rustls::pki_types::CertificateDer;
+    use super::{Crl, Revocation, verify_chain};
+    use rustls::pki_types::{CertificateDer, UnixTime};
     use webpki::EndEntityCert;
+
+    /// The freetsa.org CRL, current until 2027-09-18.
+    const CRL: &[u8] = include_bytes!("../../../tests/fixtures/freetsa.crl");
+
+    /// A time inside the validity of [`CRL`], so the tests do not depend on the clock.
+    const NOW: &str = "2026-12-15T12:00:00Z";
+
+    /// Converts an RFC 3339 time for the tests.
+    fn at(rfc3339: &str) -> UnixTime {
+        super::unix_time(rfc3339).expect("valid test time")
+    }
+
+    /// Runs the full token check of the fixture with `crl` at time `now`.
+    fn check_fixture(crl: Option<&Crl>, now: &str) -> crate::Result<Revocation> {
+        check(
+            include_bytes!("../../../tests/fixtures/root.tsr"),
+            ROOT,
+            crl,
+            now,
+        )
+    }
+
+    /// Runs the full token check of `response` against `root` with `crl` at time `now`.
+    fn check(
+        response: &[u8],
+        root: &[u8],
+        crl: Option<&Crl>,
+        now: &str,
+    ) -> crate::Result<Revocation> {
+        let info = super::super::TstInfo::parse_response(response).expect("TSTInfo");
+        let signed = super::super::signed_data(response).expect("signed data");
+
+        super::verify(signed, root, &info.gen_time, crl, at(now))
+    }
+
+    #[test]
+    fn revocation_after_the_token_keeps_it_only_for_a_harmless_reason() {
+        let tsr = include_bytes!("../../../tests/fixtures/test-pki/test.tsr");
+        let root = include_bytes!("../../../tests/fixtures/test-pki/ca.der");
+        let superseded = Crl::parse(include_bytes!(
+            "../../../tests/fixtures/test-pki/superseded.crl"
+        ))
+        .expect("parse");
+        let compromised = Crl::parse(include_bytes!(
+            "../../../tests/fixtures/test-pki/key-compromise.crl"
+        ))
+        .expect("parse");
+
+        let kept = check(tsr, root, Some(&superseded), NOW).expect("superseded keeps the token");
+        assert!(
+            matches!(&kept, Revocation::Good(d) if d.contains("revoked 2026-12-15 (Superseded), after the timestamp")),
+            "{kept:?}"
+        );
+
+        let error = check(tsr, root, Some(&compromised), NOW)
+            .expect_err("key compromise invalidates the token")
+            .to_string();
+        assert!(
+            error.contains("revoked 2026-12-15 (KeyCompromise)"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn current_crl_shows_the_tsa_certificate_as_good() {
+        let crl = Crl::parse(CRL).expect("parse");
+
+        assert_eq!(
+            check_fixture(Some(&crl), NOW).expect("verify"),
+            Revocation::Good("CRL of 2026-09-18, not listed".into())
+        );
+    }
+
+    #[test]
+    fn missing_old_or_foreign_crl_gives_unknown_not_an_error() {
+        let crl = Crl::parse(CRL).expect("parse");
+        let other =
+            Crl::parse(include_bytes!("../../../tests/fixtures/other-ca.crl")).expect("parse");
+        let mut forged = super::super::crl::tests::der_of(&crl);
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+        let forged = Crl::parse(&forged).expect("parse");
+
+        for (name, crl, now) in [
+            ("none", None, NOW),
+            ("out of date", Some(&crl), "2027-10-01T00:00:00Z"),
+            ("other issuer", Some(&other), NOW),
+            ("bad signature", Some(&forged), NOW),
+        ] {
+            let status = check_fixture(crl, now).expect(name);
+            assert!(
+                matches!(status, Revocation::Unknown(_)),
+                "{name}: {status:?}"
+            );
+        }
+    }
 
     /// The pinned freetsa.org root.
     const ROOT: &[u8] = include_bytes!("freetsa-root.der");
@@ -337,9 +463,9 @@ pub(super) mod tests {
         let leaf = CertificateDer::from(certs[0].as_slice());
         let leaf = EndEntityCert::try_from(&leaf).expect("leaf");
 
-        assert!(verify_chain(&leaf, &refs, ROOT, "2026-12-15T10:00:00Z").is_ok());
-        assert!(verify_chain(&leaf, &refs, ROOT, "2041-01-01T00:00:00Z").is_err());
-        assert!(verify_chain(&leaf, &refs, ROOT, "2026-01-01T00:00:00Z").is_err());
+        assert!(verify_chain(&leaf, &refs, ROOT, at("2026-12-15T10:00:00Z")).is_ok());
+        assert!(verify_chain(&leaf, &refs, ROOT, at("2041-01-01T00:00:00Z")).is_err());
+        assert!(verify_chain(&leaf, &refs, ROOT, at("2026-01-01T00:00:00Z")).is_err());
     }
 
     #[test]
@@ -350,6 +476,6 @@ pub(super) mod tests {
         let leaf = EndEntityCert::try_from(&leaf).expect("leaf");
 
         // The leaf itself is no valid anchor for its own chain.
-        assert!(verify_chain(&leaf, &refs, &certs[0], "2026-12-15T10:00:00Z").is_err());
+        assert!(verify_chain(&leaf, &refs, &certs[0], at("2026-12-15T10:00:00Z")).is_err());
     }
 }

@@ -1,6 +1,6 @@
 //! An offline sealer that "timestamps" by storing `SHA-384(root.bin)`.
 
-use merkle_seal::seal::{Attestation, BoxFuture, Sealer, Status, root_sha384};
+use merkle_seal::seal::{Attestation, BoxFuture, Revocation, Sealer, Status, root_sha384};
 use merkle_seal::tree::Hash;
 use merkle_seal::{Error, Result};
 
@@ -27,9 +27,9 @@ impl Sealer for FakeSealer {
         })
     }
 
-    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()> {
+    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<Revocation> {
         if proof == root_sha384(root) {
-            Ok(())
+            Ok(Revocation::NotApplicable)
         } else {
             Err(Error::Format("fake proof mismatch".into()))
         }

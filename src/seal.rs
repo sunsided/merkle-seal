@@ -60,6 +60,21 @@ impl Status {
     }
 }
 
+/// Revocation status of the certificate that signed a proof.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "state", content = "detail", rename_all = "snake_case")]
+pub enum Revocation {
+    /// The proof has no certificate, for example an OpenTimestamps proof.
+    NotApplicable,
+    /// A current CRL does not revoke the certificate for this token. The text
+    /// names the CRL and, when the certificate is revoked later with a
+    /// harmless reason, the revocation.
+    Good(String),
+    /// The status is not known: no CRL is loaded, the CRL is out of date, or
+    /// it does not verify. The text says which.
+    Unknown(String),
+}
+
 /// Proof that a sealer returned for one root.
 #[derive(Debug, Clone)]
 pub struct Attestation {
@@ -103,16 +118,29 @@ pub trait Sealer: Send + Sync {
         Box::pin(async { Ok(None) })
     }
 
-    /// Checks that `proof` commits to `root`.
+    /// Loads data that [`Sealer::check_binding`] needs from the service, such as a CRL.
     ///
-    /// This check is local. It does not contact the service and does not
-    /// check the signature or the blockchain.
+    /// The log calls it when it opens and on each upgrade pass. The default does nothing.
     ///
     /// # Errors
     ///
-    /// Returns [`crate::Error::Format`] when the proof is malformed or commits
-    /// to a different root.
-    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()>;
+    /// Returns an error when the service is unreachable. The sealer keeps the data it had.
+    fn refresh(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async { Ok(()) })
+    }
+
+    /// Checks that `proof` commits to `root`, and returns the revocation
+    /// status of the certificate that signed it.
+    ///
+    /// This check is local. It does not contact the service and does not
+    /// check the blockchain. It uses the data of the last [`Sealer::refresh`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`crate::Error::Format`] when the proof is malformed, commits
+    /// to a different root, or comes from a revoked certificate that the
+    /// proof cannot outlive.
+    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<Revocation>;
 }
 
 /// Returns `SHA-256(root.bin)`, the file digest that OpenTimestamps stamps.

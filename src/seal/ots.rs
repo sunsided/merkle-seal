@@ -16,7 +16,7 @@ pub mod codec;
 
 use codec::{Attestation as OtsAttestation, DetachedFile, Op, Timestamp};
 
-use super::{Attestation, BoxFuture, Sealer, Status, root_sha256};
+use super::{Attestation, BoxFuture, Revocation, Sealer, Status, root_sha256};
 use crate::tree::Hash;
 use crate::{Error, Result};
 
@@ -210,7 +210,7 @@ impl Sealer for OpenTimestamps {
         Box::pin(async move { self.upgrade_file(DetachedFile::parse(proof)?).await })
     }
 
-    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()> {
+    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<Revocation> {
         let file = DetachedFile::parse(proof)?;
 
         if file.digest != root_sha256(root) {
@@ -219,7 +219,7 @@ impl Sealer for OpenTimestamps {
             ));
         }
 
-        Ok(())
+        Ok(Revocation::NotApplicable)
     }
 }
 

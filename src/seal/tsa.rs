@@ -13,14 +13,21 @@
 //! root at freetsa.org). The operator ML-DSA signature on the tree head gives
 //! the post-quantum protection.
 
+mod crl;
 mod der;
 mod token;
 
+use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
+
+use rustls::pki_types::UnixTime;
+
 use der::Reader;
 
-use super::{Attestation, BoxFuture, Sealer, Status, root_sha384};
+use super::{Attestation, BoxFuture, Revocation, Sealer, Status, root_sha384};
 use crate::tree::Hash;
 use crate::{Error, Result};
+use crl::Crl;
 
 /// Backend name.
 const NAME: &str = "tsa";
@@ -42,6 +49,15 @@ const SHA384_OID: [u8; 9] = [0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04, 0x02, 0x0
 /// `a6379e7cecc05faa3cbf076013d745e327bbbaa38c0b9af22469d4701d18aabc`.
 pub const FREETSA_ROOT: &[u8] = include_bytes!("tsa/freetsa-root.der");
 
+/// CRL of the freetsa.org root CA, which covers the TSA certificate.
+pub const FREETSA_CRL_URL: &str = "http://www.freetsa.org/crl/root_ca.crl";
+
+/// Largest CRL that the sealer accepts.
+const MAX_CRL_LEN: usize = 1024 * 1024;
+
+/// Time after which [`Sealer::refresh`] loads the CRL again, so a new revocation shows within it.
+const CRL_MAX_AGE: Duration = Duration::from_secs(3600);
+
 /// Largest TSA response that the sealer accepts.
 const MAX_RESPONSE_LEN: usize = 64 * 1024;
 
@@ -54,6 +70,10 @@ pub struct Rfc3161 {
     url: String,
     /// DER of the root certificate that every token must chain to.
     trust_anchor: Vec<u8>,
+    /// Where [`Sealer::refresh`] loads the CRL. `None` when only [`Rfc3161::with_crl`] supplies one.
+    crl_url: Option<String>,
+    /// Last CRL that loaded, shared by all clones, with the time it loaded.
+    crl: Arc<RwLock<Option<(Crl, Instant)>>>,
 }
 
 impl Rfc3161 {
@@ -72,7 +92,57 @@ impl Rfc3161 {
             client,
             url: url.to_owned(),
             trust_anchor: FREETSA_ROOT.to_vec(),
+            crl_url: Some(FREETSA_CRL_URL.to_owned()),
+            crl: Arc::default(),
         }
+    }
+
+    /// Sets where [`Sealer::refresh`] loads the CRL. `None` turns loading off.
+    #[must_use]
+    pub fn with_crl_url(mut self, url: Option<&str>) -> Self {
+        self.crl_url = url.map(str::to_owned);
+        self
+    }
+
+    /// Loads a CRL (PEM or DER) now, for example for an audit without network.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the bytes are not a CRL.
+    pub fn with_crl(self, crl: &[u8]) -> Result<Self> {
+        self.store_crl(Crl::parse(crl)?);
+        Ok(self)
+    }
+
+    /// Replaces the cached CRL.
+    fn store_crl(&self, crl: Crl) {
+        *self
+            .crl
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((crl, Instant::now()));
+    }
+
+    /// Returns true when no CRL is cached, or the cached one is older than [`CRL_MAX_AGE`].
+    fn crl_is_due(&self) -> bool {
+        self.crl
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .is_none_or(|(_, loaded)| loaded.elapsed() >= CRL_MAX_AGE)
+    }
+
+    /// Downloads the CRL from `crl_url` and caches it. Does nothing without a URL.
+    async fn load_crl(&self) -> Result<()> {
+        let Some(url) = &self.crl_url else {
+            return Ok(());
+        };
+        let response = self.client.get(url).send().await?.error_for_status()?;
+        let crl = Crl::parse(&crate::http::read_limited(response, MAX_CRL_LEN).await?)?;
+
+        // The lock is taken only after the download, never across an await.
+        self.store_crl(crl);
+
+        Ok(())
     }
 
     /// Sets the DER root certificate that every token must chain to.
@@ -83,16 +153,30 @@ impl Rfc3161 {
     }
 
     /// Checks a complete response: the token signature, its chain, and the imprint.
-    fn verify(&self, response: &[u8], imprint: &[u8; 48]) -> Result<TstInfo> {
+    ///
+    /// Returns the token and the revocation status of its TSA certificate.
+    fn verify(&self, response: &[u8], imprint: &[u8; 48]) -> Result<(TstInfo, Revocation)> {
         let info = TstInfo::parse_response(response)?;
 
         if info.hash_oid != SHA384_OID || info.hashed_message != imprint {
             return Err(Error::Format("TSA imprint does not match the root".into()));
         }
 
-        token::verify(signed_data(response)?, &self.trust_anchor, &info.gen_time)?;
+        let crl = self
+            .crl
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .map(|(crl, _)| crl.clone());
+        let revocation = token::verify(
+            signed_data(response)?,
+            &self.trust_anchor,
+            &info.gen_time,
+            crl.as_ref(),
+            UnixTime::now(),
+        )?;
 
-        Ok(info)
+        Ok((info, revocation))
     }
 
     /// Sends a request and returns the raw response body.
@@ -121,10 +205,16 @@ impl Sealer for Rfc3161 {
 
     fn seal<'a>(&'a self, root: &'a Hash) -> BoxFuture<'a, Result<Attestation>> {
         Box::pin(async move {
+            if self.crl_is_due()
+                && let Err(e) = self.load_crl().await
+            {
+                tracing::warn!(error = %e, "TSA CRL did not load; revocation status unknown");
+            }
+
             let nonce = random_nonce()?;
             let imprint = root_sha384(root);
             let response = self.post(build_request(&imprint, nonce)).await?;
-            let info = self.verify(&response, &imprint)?;
+            let (info, revocation) = self.verify(&response, &imprint)?;
 
             if info.nonce.as_deref() != Some(nonce.as_slice()) {
                 return Err(sealer_error("TSA answer does not match the request".into()));
@@ -134,13 +224,37 @@ impl Sealer for Rfc3161 {
                 status: Status::Complete,
                 proof: response,
                 attested_time: Some(info.gen_time.clone()),
-                detail: Some(format!("serial {}", hex::encode(&info.serial))),
+                detail: Some(format!(
+                    "serial {}, {}",
+                    hex::encode(&info.serial),
+                    revocation_note(&revocation)
+                )),
             })
         })
     }
 
-    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<()> {
-        self.verify(proof, &root_sha384(root)).map(|_| ())
+    fn refresh(&self) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            if self.crl_is_due() {
+                self.load_crl().await?;
+            }
+
+            Ok(())
+        })
+    }
+
+    fn check_binding(&self, root: &Hash, proof: &[u8]) -> Result<Revocation> {
+        self.verify(proof, &root_sha384(root))
+            .map(|(_, revocation)| revocation)
+    }
+}
+
+/// Returns a short note on the revocation status, for the attestation detail.
+fn revocation_note(revocation: &Revocation) -> String {
+    match revocation {
+        Revocation::NotApplicable => "no certificate".to_owned(),
+        Revocation::Good(detail) => format!("certificate good ({detail})"),
+        Revocation::Unknown(why) => format!("revocation unknown ({why})"),
     }
 }
 

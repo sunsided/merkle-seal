@@ -2,7 +2,7 @@
 
 use serde::Serialize;
 
-use crate::seal::Status;
+use crate::seal::{Revocation, Status};
 use crate::store::{ProofRow, SealRow};
 
 /// Metadata of one appended record. The payload stays encrypted.
@@ -140,6 +140,9 @@ pub struct BindingCheck {
     /// The proof commits to the signed root. Always true for a failed proof,
     /// because a failed proof has no content to check.
     pub bound: bool,
+    /// Revocation status of the certificate that signed the proof. A revoked
+    /// certificate that the proof cannot outlive makes `bound` false instead.
+    pub revocation: Revocation,
     /// Error text when the check failed.
     pub error: Option<String>,
 }

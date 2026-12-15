@@ -321,6 +321,7 @@ Every RFC 3161 token is checked when it arrives and again at each audit and `ver
 5. **Chain**: the signer certificate chains to a **pinned root**, is valid at the token's
    `genTime` (not today, so old tokens stay valid), and has the `timeStamping` extended key
    usage. Chain building uses `rustls-webpki`, which the TLS stack already uses.
+6. **Revocation**: the signer certificate is checked against the CA's CRL (see below).
 
 The default root is the freetsa.org root CA, compiled in from
 `src/seal/tsa/freetsa-root.der`, with the SHA-256 fingerprint
@@ -332,7 +333,33 @@ TSA, set its root with `Rfc3161::with_url(..).with_trust_anchor(root_der)`.
 > its fingerprint with the one that freetsa.org publishes
 > (`openssl x509 -inform DER -in src/seal/tsa/freetsa-root.der -noout -fingerprint -sha256`).
 
-Not checked: revocation (no CRL or OCSP), and validity after the TSA certificate expires in
+### Revocation (CRL)
+
+The sealer loads the CA's CRL (`FREETSA_CRL_URL`, plain HTTP: the CRL signature is what counts)
+when the log opens, before each seal, and on each upgrade pass, at most once an hour. The
+offline checks use the cached copy, so an audit never waits for the network. The CRL must
+verify with the key of the CA that issued the TSA certificate, and must be current: its
+`nextUpdate` is in the future.
+
+A revoked TSA certificate does not always break old tokens. RFC 3161 section 4 applies:
+
+| CRL entry | Token made before the revocation | Token made after |
+|---|---|---|
+| reason unspecified, affiliationChanged, superseded, cessationOfOperation | valid | not trusted |
+| keyCompromise, cACompromise, any other reason, or no reason code | not trusted | not trusted |
+
+A compromised key can backdate `genTime`, so for those reasons the time in the token proves
+nothing. A token that is not trusted no longer anchors its seal; the record shows **Seal
+broken**, not **Tampered**, because the database did not change.
+
+When no current CRL is available (the CA is down, the process is offline, the CRL is out of
+date or does not verify), the status is **unknown**. That is a warning, not a failure: the
+inspector shows an amber "TSA certificate not revoked: unknown" row. For an offline audit,
+supply a CRL with `Rfc3161::with_crl(bytes)`; `with_crl_url` sets another source.
+
+Not checked: OCSP (webpki has no OCSP client), and an old but still current CRL replayed by
+someone on the network path (freetsa's CRLs are valid for a year). The CRL is not stored as
+evidence with the seal. Also not checked: validity after the TSA certificate expires in
 2040. That needs an evidence record (RFC 4998), which renews the time-stamp before the
 certificate or its algorithm becomes weak. The TSA signature is classical either way; the
 ML-DSA-65 tree head signature is the post-quantum layer.
@@ -355,7 +382,7 @@ The ML-DSA-65 public key is at `/api/pubkeys` and in `demo-keys/ml-dsa-65.pub`;
 
 ## Limits
 
-- TSA tokens: no revocation check, and no renewal before the TSA certificate expires (see above).
+- TSA tokens: CRL only (no OCSP), and no renewal before the TSA certificate expires (see above).
 - Bitcoin attestations are not checked against block headers (use `ots verify`).
 - OTS codec supports SHA-256, append, prepend, reverse, hexlify (no SHA-1 / RIPEMD-160 / Keccak).
 - Root recomputation is O(n) per seal/verify; fine to ~10⁶ records.

@@ -197,6 +197,7 @@ impl AuditLog {
             }),
         };
 
+        log.refresh_sealers().await;
         let report = log.audit().await?;
         Arc::get_mut(&mut log.inner)
             .expect("no clone of the log exists during open")
@@ -484,8 +485,21 @@ impl AuditLog {
         Ok(Some(info))
     }
 
+    /// Lets every sealer load what its offline checks need, such as the TSA CRL.
+    ///
+    /// A failure only logs a warning: the checks then report the status as unknown.
+    async fn refresh_sealers(&self) {
+        for sealer in &self.inner.sealers {
+            if let Err(e) = sealer.refresh().await {
+                tracing::warn!(backend = sealer.name(), error = %e, "sealer refresh failed");
+            }
+        }
+    }
+
     /// Tries to upgrade all pending proofs, for example OpenTimestamps
     /// proofs that got a Bitcoin confirmation.
+    ///
+    /// First it lets every sealer refresh its offline data (see [`Sealer::refresh`]).
     ///
     /// Returns the number of upgraded proofs.
     ///
@@ -493,6 +507,7 @@ impl AuditLog {
     ///
     /// Returns [`Error::Db`] when the database fails. Service errors are logged.
     pub async fn upgrade_pending(&self) -> Result<usize> {
+        self.refresh_sealers().await;
         let mut upgraded = 0;
 
         for row in store::proofs(&self.inner.pool, true).await? {

@@ -4,7 +4,7 @@ use super::types::{AuditReport, BindingCheck, SealCheck, SealInfo, Verification}
 use super::{AuditLog, Event, leaf_of};
 use crate::crypto::dek;
 use crate::crypto::sth;
-use crate::seal::Status;
+use crate::seal::{Revocation, Status};
 use crate::store::{self, ProofRow, SealRow};
 use crate::tree::{self, Hash, Sha384};
 use crate::{Error, Result};
@@ -283,7 +283,7 @@ impl AuditLog {
     fn check_binding(&self, root: Option<&Hash>, proof: &ProofRow) -> BindingCheck {
         let result = match (proof.status, root, self.sealer(&proof.backend)) {
             // A real failure stores no proof. Proof bytes on a failed row mean the status was changed.
-            (Status::Failed, _, _) if proof.proof.is_empty() => Ok(()),
+            (Status::Failed, _, _) if proof.proof.is_empty() => Ok(Revocation::NotApplicable),
             (Status::Failed, _, _) => Err("failed proof still has proof bytes".to_owned()),
             (_, None, _) => Err("stored root has the wrong length".to_owned()),
             (_, _, None) => Err(format!("no sealer for backend {}", proof.backend)),
@@ -292,11 +292,17 @@ impl AuditLog {
                 .map_err(|e| e.to_string()),
         };
 
+        let (revocation, error) = match result {
+            Ok(revocation) => (revocation, None),
+            Err(e) => (Revocation::NotApplicable, Some(e)),
+        };
+
         BindingCheck {
             backend: proof.backend.clone(),
             status: proof.status,
-            bound: result.is_ok(),
-            error: result.err(),
+            bound: error.is_none(),
+            revocation,
+            error,
         }
     }
 }
