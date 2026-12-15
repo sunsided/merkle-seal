@@ -9,3 +9,6 @@ Made with OpenSSL on 2026-12-15. The keys are not kept.
   genTime, reason superseded. The token stays valid (RFC 3161 section 4).
 - `key-compromise.crl`: the same revocation with reason keyCompromise. The
   token is not trusted.
+- `older-empty.crl`: an empty CRL from the same CA with thisUpdate
+  2026-01-01, still current. A replay of it must not replace a newer CRL
+  that lists the revocation.

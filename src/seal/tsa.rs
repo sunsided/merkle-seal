@@ -110,16 +110,37 @@ impl Rfc3161 {
     ///
     /// Returns [`Error::Format`] when the bytes are not a CRL.
     pub fn with_crl(self, crl: &[u8]) -> Result<Self> {
-        self.store_crl(Crl::parse(crl)?);
+        self.store_crl(Crl::parse(crl)?)?;
         Ok(self)
     }
 
-    /// Replaces the cached CRL.
-    fn store_crl(&self, crl: Crl) {
-        *self
+    /// Caches a CRL that the trust anchor signed and that is not older than the cached one.
+    ///
+    /// The CRL comes over plain HTTP. Without these checks, someone on the
+    /// path could replace a good CRL with garbage (status unknown), or with an
+    /// older one that is still current and hides a revocation.
+    ///
+    /// shortcut: only CRLs signed by the trust anchor itself are accepted. A TSA
+    /// under an intermediate CA gets status unknown; add the intermediate when needed.
+    fn store_crl(&self, crl: Crl) -> Result<()> {
+        crl.check_signed_by(&self.trust_anchor)?;
+
+        let mut cached = self
             .crl
             .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some((crl, Instant::now()));
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+        if let Some((old, _)) = cached.as_ref()
+            && crl.is_older_than(old)
+        {
+            return Err(Error::Format(
+                "TSA revocation check: the new CRL is older than the cached one".into(),
+            ));
+        }
+
+        *cached = Some((crl, Instant::now()));
+
+        Ok(())
     }
 
     /// Returns true when no CRL is cached, or the cached one is older than [`CRL_MAX_AGE`].
@@ -140,9 +161,7 @@ impl Rfc3161 {
         let crl = Crl::parse(&crate::http::read_limited(response, MAX_CRL_LEN).await?)?;
 
         // The lock is taken only after the download, never across an await.
-        self.store_crl(crl);
-
-        Ok(())
+        self.store_crl(crl)
     }
 
     /// Sets the DER root certificate that every token must chain to.
@@ -435,7 +454,56 @@ fn sealer_error(message: String) -> Error {
 
 #[cfg(test)]
 mod tests {
-    use super::{TstInfo, build_request, format_generalized_time};
+    use super::{Rfc3161, TstInfo, build_request, format_generalized_time};
+
+    /// Returns a sealer with the test PKI root as trust anchor.
+    fn test_pki_sealer() -> Rfc3161 {
+        Rfc3161::new(crate::http::client().expect("client"))
+            .with_trust_anchor(include_bytes!("../../tests/fixtures/test-pki/ca.der").to_vec())
+    }
+
+    #[test]
+    fn crl_from_another_issuer_is_not_cached() {
+        let sealer = Rfc3161::new(crate::http::client().expect("client"));
+        let foreign = include_bytes!("../../tests/fixtures/other-ca.crl");
+        let mut forged =
+            include_bytes!("../../tests/fixtures/test-pki/key-compromise.crl").to_vec();
+        let last = forged.len() - 1;
+        forged[last] ^= 1;
+
+        assert!(sealer.clone().with_crl(foreign).is_err());
+        assert!(sealer.clone().with_crl(&forged).is_err());
+        assert!(test_pki_sealer().with_crl(&forged).is_err());
+        assert!(
+            sealer
+                .with_crl(include_bytes!("../../tests/fixtures/freetsa.crl"))
+                .is_ok()
+        );
+    }
+
+    #[test]
+    fn older_crl_cannot_hide_a_revocation() {
+        let sealer = test_pki_sealer()
+            .with_crl(include_bytes!(
+                "../../tests/fixtures/test-pki/key-compromise.crl"
+            ))
+            .expect("newer CRL");
+        let older = super::Crl::parse(include_bytes!(
+            "../../tests/fixtures/test-pki/older-empty.crl"
+        ))
+        .expect("parse");
+
+        assert!(sealer.store_crl(older).is_err());
+
+        let tsr = include_bytes!("../../tests/fixtures/test-pki/test.tsr");
+        let info = TstInfo::parse_response(tsr).expect("TSTInfo");
+        let imprint: [u8; 48] = info.hashed_message.as_slice().try_into().expect("SHA-384");
+        let error = sealer
+            .verify(tsr, &imprint)
+            .expect_err("revoked")
+            .to_string();
+        assert!(error.contains("KeyCompromise"), "{error}");
+    }
 
     /// Wraps `contents` in a DER element with a short or 2-byte length.
     fn tlv(tag: u8, contents: &[u8]) -> Vec<u8> {

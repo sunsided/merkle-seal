@@ -26,6 +26,9 @@ use super::der::{self, Reader};
 use crate::seal::Revocation;
 use crate::{Error, Result};
 
+/// DER tag of `BIT STRING`.
+const BIT_STRING: u8 = 0x03;
+
 /// DER tag of `UTCTime`.
 const UTC_TIME: u8 = 0x17;
 
@@ -62,6 +65,42 @@ impl Crl {
             this_update,
             next_update,
         })
+    }
+
+    /// Checks that the key of the certificate `issuer_der` signed this CRL.
+    ///
+    /// The sealer calls it before it caches a CRL, so a CRL from the network
+    /// path can never replace one that the pinned root signed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`Error::Format`] when the signature does not verify.
+    pub fn check_signed_by(&self, issuer_der: &[u8]) -> Result<()> {
+        // CertificateList ::= SEQUENCE { tbsCertList SEQUENCE, signatureAlgorithm SEQUENCE, signature BIT STRING }
+        let mut list = Reader::new(&self.der).nested(der::SEQUENCE)?;
+        let tbs = list.raw()?;
+        list.expect(der::SEQUENCE)?;
+        let [0, signature @ ..] = list.expect(BIT_STRING)? else {
+            return Err(invalid("CRL signature has unused bits"));
+        };
+        let issuer = CertificateDer::from(issuer_der);
+        let issuer = EndEntityCert::try_from(&issuer)
+            .map_err(|e| invalid(&format!("CRL issuer certificate: {e}")))?;
+        let verified = webpki::ALL_VERIFICATION_ALGS
+            .iter()
+            .any(|alg| issuer.verify_signature(*alg, tbs, signature).is_ok());
+
+        if verified {
+            Ok(())
+        } else {
+            Err(invalid("the pinned root did not sign the CRL"))
+        }
+    }
+
+    /// Returns true when this CRL is older than `other`, so it must not replace it.
+    #[must_use]
+    pub fn is_older_than(&self, other: &Self) -> bool {
+        self.this_update.as_secs() < other.this_update.as_secs()
     }
 
     /// Returns true when `now` is before the CRL's `nextUpdate`.

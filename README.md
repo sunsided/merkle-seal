@@ -357,8 +357,14 @@ date or does not verify), the status is **unknown**. That is a warning, not a fa
 inspector shows an amber "TSA certificate not revoked: unknown" row. For an offline audit,
 supply a CRL with `Rfc3161::with_crl(bytes)`; `with_crl_url` sets another source.
 
-Not checked: OCSP (webpki has no OCSP client), and an old but still current CRL replayed by
-someone on the network path (freetsa's CRLs are valid for a year). The CRL is not stored as
+A CRL is cached only when the pinned root signed it and it is not older (`thisUpdate`) than
+the cached one. So nobody on the HTTP path can swap a good CRL for garbage, or for an older one
+that hides a revocation, while the process runs. (Only CRLs that the root itself signs are
+accepted; a TSA under an intermediate CA gets status unknown.)
+
+Not checked: OCSP (webpki has no OCSP client), and an old but still current CRL replayed to a
+freshly started process, which has no cached CRL to compare with (freetsa's CRLs are valid for a
+year). The CRL is not stored as
 evidence with the seal. Also not checked: validity after the TSA certificate expires in
 2040. That needs an evidence record (RFC 4998), which renews the time-stamp before the
 certificate or its algorithm becomes weak. The TSA signature is classical either way; the
