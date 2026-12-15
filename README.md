@@ -1,6 +1,6 @@
 # merkle-seal
 
-A tamper-evident, append-only audit log on SQLite (sqlx). Every record becomes a leaf in a
+A tamper-evident, append-only audit log on a SQL database (sqlx). Every record becomes a leaf in a
 continuously growing Merkle tree (RFC 6962 structure). Each seal signs the tree head with a
 post-quantum signature and anchors the root with **free external timestamps**:
 OpenTimestamps (Bitcoin) and an RFC 3161 TSA (freetsa.org).
@@ -9,6 +9,14 @@ OpenTimestamps (Bitcoin) and an RFC 3161 TSA (freetsa.org).
 
 *The weather demo: record 57 selected, encrypted under data key 2. The tree is shown as it was sealed by S3. The blue
 path leads to the signed root, and light-blue nodes are the inclusion proof.*
+
+> **SQLite is a stand-in.** This project uses SQLite to keep the demo self-contained (one
+> file, no server). The design does not depend on SQLite: it needs four plain tables with
+> integer, text and binary columns, and no database feature is part of the trust model.
+> The schema ports to PostgreSQL, MySQL or SQL Server with small type changes (`BLOB` becomes `bytea`,
+> `VARBINARY`; `AUTOINCREMENT` becomes an identity column). To port it, change `src/store.rs`, the migrations and the pool
+> type in `AuditLog` (now `sqlx::SqlitePool`). The tree, crypto, seal and check code stays
+> unchanged.
 
 ## Post-quantum map
 
@@ -28,7 +36,7 @@ plaintext (they order the log and are bound into the AEAD associated data).
 
 ## How trust works
 
-Seal rows live in the same editable SQLite file, so the database is never trusted:
+Seal rows live in the same editable database as the records, so the database is never trusted:
 
 1. Every check re-hashes the stored rows.
 2. The ML-DSA-65 signature binds `(tree_size, root, created_at)`.
