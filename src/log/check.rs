@@ -180,7 +180,10 @@ impl AuditLog {
                 continue;
             };
 
-            if row.dek_id != Some(header) {
+            // An empty column for a missing key follows from the missing key; report that once below.
+            let column_unexplained = row.dek_id.is_some() || known.contains(&header);
+
+            if row.dek_id != Some(header) && column_unexplained {
                 problems.push(format!(
                     "record {}: dek_id column {:?} differs from the envelope header ({header})",
                     row.idx, row.dek_id

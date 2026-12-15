@@ -219,15 +219,16 @@ async fn database_without_data_keys_does_not_open() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log = open(dir.path()).await;
     append(&log, 1).await;
-    // Simulate a database from before DEK support: no keys, no references.
-    sqlx::query("UPDATE records SET dek_id = NULL")
-        .execute(log.pool())
-        .await
-        .expect("clear");
-    sqlx::query("DELETE FROM deks")
-        .execute(log.pool())
-        .await
-        .expect("delete");
+    // Simulate a database from before DEK support: v1 envelopes, no keys, no references.
+    for sql in [
+        "UPDATE records SET dek_id = NULL, envelope = X'01' || substr(envelope, 2)",
+        "DELETE FROM deks",
+    ] {
+        sqlx::query(sql)
+            .execute(log.pool())
+            .await
+            .expect("simulate v1");
+    }
     let pool = log.pool().clone();
     drop(log);
 
@@ -391,6 +392,63 @@ async fn records_reference_their_data_key() {
         "{joined}"
     );
     assert!(log.decrypt(0).await.is_ok());
+}
+
+#[tokio::test]
+async fn deleted_data_key_is_reported_and_its_id_not_reused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+
+    // The foreign key blocks the delete, so switch it off on one connection, as an attacker could.
+    let mut conn = log.pool().acquire().await.expect("connection");
+    sqlx::query("PRAGMA foreign_keys = OFF")
+        .execute(&mut *conn)
+        .await
+        .expect("pragma");
+    sqlx::query("DELETE FROM deks WHERE id = 2")
+        .execute(&mut *conn)
+        .await
+        .expect("delete");
+    sqlx::query("PRAGMA foreign_keys = ON")
+        .execute(&mut *conn)
+        .await
+        .expect("pragma");
+    drop(conn);
+    drop(log);
+
+    let log = open(dir.path()).await;
+    let missing = "data key 2 is missing, but 1 records use it".to_owned();
+    assert_eq!(log.open_audit().problems, vec![missing.clone()]);
+
+    // The next key gets id 3, not the deleted id 2, so the problem stays visible.
+    append(&log, 1).await;
+    assert_eq!(log.verify_record(4).await.expect("verify").dek_id, Some(3));
+    assert_eq!(log.audit().await.expect("audit").problems, vec![missing]);
+    assert!(!log.verify_record(3).await.expect("verify").is_valid());
+}
+
+#[tokio::test]
+async fn database_with_all_data_keys_deleted_opens_and_reports_them() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 4).await;
+    for sql in ["UPDATE records SET dek_id = NULL", "DELETE FROM deks"] {
+        sqlx::query(sql)
+            .execute(log.pool())
+            .await
+            .expect("delete keys");
+    }
+    drop(log);
+
+    let log = open(dir.path()).await;
+    assert_eq!(
+        log.open_audit().problems,
+        [
+            "data key 1 is missing, but 3 records use it",
+            "data key 2 is missing, but 1 records use it",
+        ]
+    );
 }
 
 #[tokio::test]

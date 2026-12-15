@@ -118,7 +118,10 @@ A record names its DEK twice:
   `PRAGMA foreign_keys = ON`). The column is outside the leaf hash, so it is never trusted. It
   makes joins possible (`keyctl list` shows the record range of each key, so you see what an
   erasure makes unreadable), and the database refuses to delete a DEK that records use. The
-  audit reports a column that differs from the header, and a header id without a `deks` row.
+  audit reports a column that differs from the header, and a header id without a `deks` row
+  (a deleted key: the log still opens, and the audit names each missing key and how many
+  records it leaves unreadable). New keys never reuse an id that a record header names, so a
+  deleted key stays visible.
   Rows from before the column existed get it from the header when the log opens.
 
 The `deks` table is outside the Merkle tree on purpose: if you re-wrap the DEKs under a new

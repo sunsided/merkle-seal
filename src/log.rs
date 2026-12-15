@@ -144,8 +144,9 @@ impl AuditLog {
     /// # Errors
     ///
     /// Returns [`Error::Db`] when the database cannot be read, and
-    /// [`Error::Format`] when the database holds records but no data keys.
-    /// Such a database comes from a version before DEK support; reset it.
+    /// [`Error::Format`] when the database holds version 1 envelopes and no
+    /// data keys. Such a database comes from a version before DEK support;
+    /// reset it.
     ///
     /// # Panics
     ///
@@ -159,7 +160,13 @@ impl AuditLog {
         let rows = store::records(&pool, None).await?;
         let max_dek_id = store::max_dek_id(&pool).await?;
 
-        if max_dek_id.is_none() && !rows.is_empty() {
+        // Only real v1 envelopes mean an old database. Deleted key rows under v2
+        // envelopes are evidence: the log opens and the audit reports them.
+        if max_dek_id.is_none()
+            && rows
+                .iter()
+                .any(|r| r.envelope.first() != Some(&dek::VERSION))
+        {
             return Err(Error::Format(
                 "the database has records without data keys (envelope v1); reset the database"
                     .into(),
@@ -181,7 +188,7 @@ impl AuditLog {
                 leaves: Mutex::new(leaves),
                 dek: Mutex::new(DekSlot {
                     policy,
-                    next_id: max_dek_id.map_or(1, |id| id.saturating_add(1)),
+                    next_id: next_dek_id(max_dek_id, &rows),
                     active: None,
                 }),
                 sealed_size: Mutex::new(sealed_size),
@@ -684,14 +691,31 @@ async fn run_sealer(sealer: &dyn Sealer, root: &Hash) -> Attestation {
     }
 }
 
+/// Returns the id for the next DEK: one more than any id in `deks` or in a record header.
+///
+/// The record headers count too. When someone deletes the highest `deks`
+/// row, a new key must not take over its id: the old records would then
+/// name the new key, and the audit would no longer see the missing key.
+fn next_dek_id(max_stored: Option<u64>, rows: &[RecordRow]) -> u64 {
+    rows.iter()
+        .filter_map(|r| dek::key_id(&r.envelope).ok())
+        .chain(max_stored)
+        .max()
+        .map_or(1, |id| id.saturating_add(1))
+}
+
 /// Copies the DEK id from the envelope header into `records.dek_id` where the column is empty.
 ///
-/// Rows whose header does not parse stay empty; the audit reports them.
+/// Rows whose header does not parse, or names a key without a `deks` row,
+/// stay empty; the audit reports them.
 async fn fill_record_dek_ids(pool: &SqlitePool, rows: &[RecordRow]) -> Result<()> {
+    let known: std::collections::HashSet<u64> =
+        store::deks(pool).await?.iter().map(|k| k.id).collect();
     let missing: Vec<(u64, u64)> = rows
         .iter()
         .filter(|r| r.dek_id.is_none())
         .filter_map(|r| dek::key_id(&r.envelope).ok().map(|id| (r.idx, id)))
+        .filter(|(_, id)| known.contains(id))
         .collect();
 
     if missing.is_empty() {
