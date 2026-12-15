@@ -447,3 +447,36 @@ async fn erasure_is_not_blocked_by_a_tampered_tail() {
     assert!(err.to_string().contains("is erased"), "{err}");
     assert!(b.verify_record(0).await.expect("verify").dek_erased);
 }
+
+#[tokio::test]
+async fn copied_row_of_an_erased_key_needs_a_real_newer_record() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let a = instance(dir.path()).await;
+    let b = instance(dir.path()).await;
+    append(&b, "b", 3).await;
+    assert!(a.erase_dek(1).await.expect("erase"));
+
+    // As after the fallback erasure: drop the dek-erased record, so no newer key follows.
+    // Then a copy of record 0 (erased key 1), and one more copy whose dek_id column claims the newer key 2.
+    let copy = "INSERT INTO records SELECT ?, created_at, kind, envelope, leaf_hash, ? \
+                FROM records WHERE idx = 0";
+    sqlx::query("DELETE FROM records WHERE idx = 3")
+        .execute(a.pool())
+        .await
+        .expect("delete");
+    for (idx, dek_id) in [(3, 1), (4, 2)] {
+        sqlx::query(copy)
+            .bind(idx)
+            .bind(dek_id)
+            .execute(a.pool())
+            .await
+            .expect("copy");
+    }
+
+    assert!(b.seal_now().await.is_err());
+    assert_eq!(
+        b.snapshot().await.expect("snapshot").leaves.len(),
+        3,
+        "nothing added"
+    );
+}

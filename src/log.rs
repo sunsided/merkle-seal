@@ -128,6 +128,24 @@ impl Chain {
         u64::try_from(self.leaves.len()).expect("usize fits in u64")
     }
 
+    /// Returns the state that [`Chain::reset`] restores.
+    fn mark(&self) -> ChainMark {
+        ChainMark {
+            len: self.leaves.len(),
+            max_header_dek: self.max_header_dek,
+            last_dek: self.last_dek,
+            last_created_at: self.last_created_at.clone(),
+        }
+    }
+
+    /// Drops all rows added since `mark`.
+    fn reset(&mut self, mark: ChainMark) {
+        self.leaves.truncate(mark.len);
+        self.max_header_dek = mark.max_header_dek;
+        self.last_dek = mark.last_dek;
+        self.last_created_at = mark.last_created_at;
+    }
+
     /// Adds one stored row.
     fn push(&mut self, row: &RecordRow, leaf: Hash) {
         self.leaves.push(leaf);
@@ -139,6 +157,18 @@ impl Chain {
 
         self.last_created_at.clone_from(&row.created_at);
     }
+}
+
+/// The state of a [`Chain`] before a catch-up, so a failed catch-up adds nothing.
+struct ChainMark {
+    /// Number of leaves.
+    len: usize,
+    /// See [`Chain::max_header_dek`].
+    max_header_dek: u64,
+    /// See [`Chain::last_dek`].
+    last_dek: u64,
+    /// See [`Chain::last_created_at`].
+    last_created_at: String,
 }
 
 /// An unwrapped DEK that this instance used last, so appends do not unwrap it every time.
@@ -496,7 +526,7 @@ impl AuditLog {
     /// Returns the new records, so the caller can send their events. Run it
     /// under the database write lock before an append or a seal, so the index
     /// and the root include the records of all instances. A row that fails a
-    /// check stops the catch-up: the rows before it stay in the chain.
+    /// check stops the catch-up, and the chain stays as it was before.
     ///
     /// # Errors
     ///
@@ -508,7 +538,24 @@ impl AuditLog {
         chain: &mut Chain,
     ) -> Result<Vec<Record>> {
         let rows = store::records_from(db, chain.len()).await?;
+        let saved = chain.mark();
+        let added = self.add_checked(rows, chain).await;
+
+        if added.is_err() {
+            chain.reset(saved);
+        }
+
+        added
+    }
+
+    /// Checks `rows` in order and adds them to `chain`. On an error the caller resets the chain.
+    ///
+    /// A row of an erased key cannot decrypt, so it counts only when a later
+    /// row of this batch decrypts under a newer key (see
+    /// [`AuditLog::check_written_by_log`]).
+    async fn add_checked(&self, rows: Vec<RecordRow>, chain: &mut Chain) -> Result<Vec<Record>> {
         let mut records = Vec::with_capacity(rows.len());
+        let mut unconfirmed: Option<(u64, u64)> = None;
 
         for row in rows {
             if row.idx != chain.len() {
@@ -519,10 +566,21 @@ impl AuditLog {
                 )));
             }
 
-            self.check_written_by_log(&row, chain).await?;
+            // Keep the first unconfirmed row for the message, and the newest erased key.
+            unconfirmed = self
+                .check_written_by_log(&row, chain)
+                .await?
+                .map(|erased| unconfirmed.map_or((row.idx, erased), |(first, _)| (first, erased)));
+
             let leaf = leaf_of(&row);
             chain.push(&row, leaf);
             records.push(record_of(&row, leaf));
+        }
+
+        if let Some((idx, key)) = unconfirmed {
+            return Err(Error::Format(format!(
+                "record {idx}: data key {key} is erased and no later record decrypts under a newer key"
+            )));
         }
 
         Ok(records)
@@ -541,10 +599,14 @@ impl AuditLog {
     /// follow the last record. When the record could not be written, rows of
     /// the erased key at the tail fail until a later append uses a newer key.
     ///
+    /// Returns the key id when the key is erased: the caller must then
+    /// confirm the row with a later row that decrypts. A later row that
+    /// decrypts always has a newer key, as the erased key cannot decrypt.
+    ///
     /// # Errors
     ///
     /// Returns [`Error::Format`] when one of these checks fails.
-    async fn check_written_by_log(&self, row: &RecordRow, chain: &Chain) -> Result<()> {
+    async fn check_written_by_log(&self, row: &RecordRow, chain: &Chain) -> Result<Option<u64>> {
         let key = dek::key_id(&row.envelope)?;
         let unauthored = |why: String| {
             Error::Format(format!(
@@ -573,13 +635,8 @@ impl AuditLog {
 
             // An erasure writes its record on a newer key. Without such a later record (the
             // erasure went in alone), a row of the erased key can be a copy at the tail.
-            return if store::newer_key_after(&self.inner.pool, row.idx, key).await? {
-                Ok(())
-            } else {
-                Err(unauthored(format!(
-                    "data key {key} is erased and no later record uses a newer key"
-                )))
-            };
+            // The caller confirms it with a later row that decrypts under a newer key.
+            return Ok(Some(key));
         }
 
         let dek = Dek::unwrap(key, &self.inner.keys, &stored.wrapped)
@@ -595,13 +652,13 @@ impl AuditLog {
             &record_aad(row.idx, &row.created_at, &row.kind),
             &row.envelope,
         )
-        .map(|_| ())
+        .map(|_| None)
         .map_err(|e| unauthored(e.to_string()))
     }
 
     /// Locks the chain and catches it up with the database.
     ///
-    /// A failed catch-up keeps the chain as far as it got and logs a
+    /// A failed catch-up keeps the chain as it was and logs a
     /// warning: readers then work on what this instance saw so far.
     async fn synced_chain(&self) -> tokio::sync::MutexGuard<'_, Chain> {
         let (chain, failure) = self.try_synced_chain().await;
