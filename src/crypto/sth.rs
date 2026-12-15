@@ -71,31 +71,52 @@ pub fn verify_with_public(
 }
 
 /// Domain separation label of an erasure statement.
-const ERASURE_LABEL: &[u8] = b"merkle-seal dek erased v1";
+const ERASURE_LABEL: &[u8] = b"merkle-seal dek erased v2";
 
-/// Builds the exact erasure statement that the operator signs.
-fn erasure_message(dek_id: u64, erased_at: &str) -> Vec<u8> {
-    let mut msg = ERASURE_LABEL.to_vec();
-    msg.extend_from_slice(&dek_id.to_be_bytes());
-    crate::framing::put_bytes(&mut msg, erased_at.as_bytes());
-
-    msg
+/// A crypto-erasure statement: which data key was erased, and when.
+///
+/// The statement names the key by its id, its creation time and the KEK
+/// that wrapped it. A signature from one log, or for another key with the
+/// same id, does not verify for this key.
+#[derive(Debug, Clone, Copy)]
+pub struct Erasure<'a> {
+    /// Id of the erased data key.
+    pub dek_id: u64,
+    /// Creation time of the data key, from its `deks` row.
+    pub dek_created_at: &'a str,
+    /// Id of the KEK that wrapped the key, see [`super::PublicKeys::kek_id`].
+    pub kek_id: &'a [u8],
+    /// Time of the erasure.
+    pub erased_at: &'a str,
 }
 
-/// Signs the statement "data key `dek_id` was erased at `erased_at`".
+impl Erasure<'_> {
+    /// Builds the exact message that the operator signs.
+    fn message(&self) -> Vec<u8> {
+        let mut msg = ERASURE_LABEL.to_vec();
+        msg.extend_from_slice(&self.dek_id.to_be_bytes());
+        crate::framing::put_bytes(&mut msg, self.dek_created_at.as_bytes());
+        crate::framing::put_bytes(&mut msg, self.kek_id);
+        crate::framing::put_bytes(&mut msg, self.erased_at.as_bytes());
+
+        msg
+    }
+}
+
+/// Signs an erasure statement with the operator ML-DSA-65 key.
 #[must_use]
-pub fn sign_erasure(keys: &Keys, dek_id: u64, erased_at: &str) -> Vec<u8> {
-    let signature: Signature<MlDsa65> = keys.signing().sign(&erasure_message(dek_id, erased_at));
+pub fn sign_erasure(keys: &Keys, erasure: &Erasure<'_>) -> Vec<u8> {
+    let signature: Signature<MlDsa65> = keys.signing().sign(&erasure.message());
 
     signature.encode().to_vec()
 }
 
 /// Verifies an erasure statement with the operator key in `keys`.
 #[must_use]
-pub fn verify_erasure(keys: &Keys, dek_id: u64, erased_at: &str, signature: &[u8]) -> bool {
+pub fn verify_erasure(keys: &Keys, erasure: &Erasure<'_>, signature: &[u8]) -> bool {
     Signature::<MlDsa65>::try_from(signature).is_ok_and(|signature| {
         keys.verifying()
-            .verify(&erasure_message(dek_id, erased_at), &signature)
+            .verify(&erasure.message(), &signature)
             .is_ok()
     })
 }
@@ -151,5 +172,35 @@ mod tests {
             "2026-01-01T00:00:00.000Z",
             &sig[1..]
         ));
+    }
+
+    #[test]
+    fn erasure_signature_binds_the_key_context() {
+        let keys = Keys::generate().expect("keys");
+        let erasure = super::Erasure {
+            dek_id: 3,
+            dek_created_at: "2026-01-01T00:00:00.000Z",
+            kek_id: b"kek a",
+            erased_at: "2026-02-01T00:00:00.000Z",
+        };
+        let sig = super::sign_erasure(&keys, &erasure);
+
+        assert!(super::verify_erasure(&keys, &erasure, &sig));
+        for other in [
+            super::Erasure {
+                dek_id: 4,
+                ..erasure
+            },
+            super::Erasure {
+                dek_created_at: "2026-01-01T00:00:00.001Z",
+                ..erasure
+            },
+            super::Erasure {
+                kek_id: b"kek b",
+                ..erasure
+            },
+        ] {
+            assert!(!super::verify_erasure(&keys, &other, &sig));
+        }
     }
 }

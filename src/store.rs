@@ -344,8 +344,8 @@ pub(crate) async fn replace_wraps(
 
 /// Crypto-erases data key `id`: clears its wrapped form and stores the signed erasure.
 ///
-/// Returns false when no such key exists or it was erased already. The WAL
-/// is flushed in both cases, so a call after a failed flush completes it.
+/// Returns false when no such key exists or it was erased already. The
+/// caller flushes the WAL with [`flush_wal`] afterwards.
 pub(crate) async fn erase_dek(
     pool: &SqlitePool,
     id: u64,
@@ -363,8 +363,6 @@ pub(crate) async fn erase_dek(
     .await?
     .rows_affected();
 
-    flush_wal(pool).await?;
-
     Ok(changed == 1)
 }
 
@@ -378,7 +376,7 @@ const CHECKPOINT_ATTEMPTS: u32 = 20;
 /// on another connection can block the checkpoint. SQLite reports that in
 /// the result row, not as an error, so the row is checked and the
 /// checkpoint is tried again.
-async fn flush_wal(pool: &SqlitePool) -> Result<()> {
+pub(crate) async fn flush_wal(pool: &SqlitePool) -> Result<()> {
     for attempt in 1..=CHECKPOINT_ATTEMPTS {
         let row = sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
             .fetch_one(pool)

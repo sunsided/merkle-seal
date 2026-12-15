@@ -373,14 +373,13 @@ impl AuditLog {
             slot.active = None;
         }
 
-        let erased_at = now_rfc3339();
-        let signature = sth::sign_erasure(&self.inner.keys, id, &erased_at);
-        let erased = store::erase_dek(&self.inner.pool, id, &erased_at, &signature).await?;
+        let erased = self.erase_locked(id).await?;
         drop(slot);
         drop(leaves);
 
-        if erased {
+        if let Some(erased_at) = &erased {
             tracing::warn!(dek_id = id, "crypto-erased a data key");
+            // Append before the flush, so a blocked flush cannot drop the audit record.
             self.append(
                 "dek-erased",
                 &serde_json::json!({ "dek_id": id, "erased_at": erased_at }),
@@ -388,7 +387,35 @@ impl AuditLog {
             .await?;
         }
 
-        Ok(erased)
+        store::flush_wal(&self.inner.pool).await?;
+
+        Ok(erased.is_some())
+    }
+
+    /// Signs and stores the erasure of key `id`. The caller holds the append lock.
+    ///
+    /// Returns the erasure time, or `None` when the key does not exist or
+    /// was erased already.
+    async fn erase_locked(&self, id: u64) -> Result<Option<String>> {
+        let Some(key) = store::dek(&self.inner.pool, id).await? else {
+            return Ok(None);
+        };
+
+        if key.erased_at.is_some() {
+            return Ok(None);
+        }
+
+        let erased_at = now_rfc3339();
+        let erasure = sth::Erasure {
+            dek_id: id,
+            dek_created_at: &key.created_at,
+            kek_id: &key.kek_id,
+            erased_at: &erased_at,
+        };
+        let signature = sth::sign_erasure(&self.inner.keys, &erasure);
+        let changed = store::erase_dek(&self.inner.pool, id, &erased_at, &signature).await?;
+
+        Ok(changed.then_some(erased_at))
     }
 
     /// Decrypts the payload of record `idx`.

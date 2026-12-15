@@ -103,7 +103,14 @@ pub async fn rotate_kek(pool: &SqlitePool, old: &Keys, new: &Keys) -> Result<Rot
 pub(crate) fn is_signed_erasure(keys: &Keys, key: &DekRow) -> bool {
     match (&key.erased_at, &key.erase_sig) {
         (Some(at), Some(sig)) => {
-            key.wrapped.is_empty() && sth::verify_erasure(keys, key.id, at, sig)
+            let erasure = sth::Erasure {
+                dek_id: key.id,
+                dek_created_at: &key.created_at,
+                kek_id: &key.kek_id,
+                erased_at: at,
+            };
+
+            key.wrapped.is_empty() && sth::verify_erasure(keys, &erasure, sig)
         }
         _ => false,
     }
