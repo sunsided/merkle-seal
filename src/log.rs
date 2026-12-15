@@ -377,17 +377,24 @@ impl AuditLog {
         drop(slot);
         drop(leaves);
 
-        if let Some(erased_at) = &erased {
-            tracing::warn!(dek_id = id, "crypto-erased a data key");
-            // Append before the flush, so a blocked flush cannot drop the audit record.
-            self.append(
-                "dek-erased",
-                &serde_json::json!({ "dek_id": id, "erased_at": erased_at }),
-            )
-            .await?;
-        }
+        // Append before the flush, so a blocked flush cannot drop the audit record,
+        // and flush even when the append fails, so no key bytes stay in the WAL.
+        let appended = match &erased {
+            Some(erased_at) => {
+                tracing::warn!(dek_id = id, "crypto-erased a data key");
+                self.append(
+                    "dek-erased",
+                    &serde_json::json!({ "dek_id": id, "erased_at": erased_at }),
+                )
+                .await
+                .map(|_| ())
+            }
+            None => Ok(()),
+        };
+        let flushed = store::flush_wal(&self.inner.pool).await;
 
-        store::flush_wal(&self.inner.pool).await?;
+        appended?;
+        flushed?;
 
         Ok(erased.is_some())
     }
