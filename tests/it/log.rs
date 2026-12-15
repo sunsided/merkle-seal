@@ -124,6 +124,27 @@ async fn tampered_seal_root_fails_signature_and_binding() {
 }
 
 #[tokio::test]
+async fn proof_status_flipped_to_failed_is_detected() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let log = open(dir.path()).await;
+    append(&log, 3).await;
+    log.seal_now().await.expect("seal");
+
+    sqlx::query("UPDATE seal_proofs SET status = 'failed'")
+        .execute(log.pool())
+        .await
+        .expect("tamper");
+
+    let joined = log.audit().await.expect("audit").problems.join("\n");
+    assert!(
+        joined.contains("failed proof still has proof bytes"),
+        "{joined}"
+    );
+    assert!(joined.contains("no external timestamp"), "{joined}");
+    assert!(!log.verify_record(0).await.expect("verify").is_valid());
+}
+
+#[tokio::test]
 async fn deleted_record_is_detected() {
     let dir = tempfile::tempdir().expect("temp dir");
     let log = open(dir.path()).await;

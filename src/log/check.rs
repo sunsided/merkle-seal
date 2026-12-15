@@ -202,7 +202,9 @@ impl AuditLog {
     /// Checks that one external proof commits to the signed root.
     fn check_binding(&self, root: Option<&Hash>, proof: &ProofRow) -> BindingCheck {
         let result = match (proof.status, root, self.sealer(&proof.backend)) {
-            (Status::Failed, _, _) => Ok(()),
+            // A real failure stores no proof. Proof bytes on a failed row mean the status was changed.
+            (Status::Failed, _, _) if proof.proof.is_empty() => Ok(()),
+            (Status::Failed, _, _) => Err("failed proof still has proof bytes".to_owned()),
             (_, None, _) => Err("stored root has the wrong length".to_owned()),
             (_, _, None) => Err(format!("no sealer for backend {}", proof.backend)),
             (_, Some(root), Some(sealer)) => sealer
@@ -239,6 +241,12 @@ fn describe_problems(check: &SealCheck) -> Vec<String> {
             "seal {id}: {} proof does not match: {}",
             binding.backend,
             binding.error.as_deref().unwrap_or("unknown error")
+        ));
+    }
+
+    if !check.is_anchored() {
+        problems.push(format!(
+            "seal {id}: no external timestamp commits to the root"
         ));
     }
 

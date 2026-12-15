@@ -109,13 +109,14 @@ impl OpenTimestamps {
     ///
     /// Returns `Ok(None)` while the calendar has no Bitcoin commitment yet.
     async fn fetch_upgrade(&self, uri: &str, msg: &[u8]) -> Result<Option<Timestamp>> {
-        if !is_trusted_calendar(uri) {
+        let Some(host) = trusted_calendar_host(uri) else {
             return Err(sealer_error(format!("untrusted calendar URI {uri}")));
-        }
+        };
 
+        // The request URL is rebuilt from the checked host, never from the raw URI.
         let response = self
             .client
-            .get(format!("{uri}/timestamp/{}", hex::encode(msg)))
+            .get(format!("https://{host}/timestamp/{}", hex::encode(msg)))
             .header("Accept", "application/vnd.opentimestamps.v1")
             .send()
             .await?;
@@ -260,32 +261,34 @@ impl OpenTimestamps {
 
 /// Returns true when `uri` is HTTPS and on a trusted calendar host.
 fn is_trusted_calendar(uri: &str) -> bool {
-    let Some(host) = uri.strip_prefix("https://") else {
-        return false;
-    };
-
-    !host.contains(['/', '@', ':', '?', '#'])
-        && TRUSTED_CALENDAR_SUFFIXES
-            .iter()
-            .any(|suffix| host.ends_with(suffix))
+    trusted_calendar_host(uri).is_some()
 }
 
-/// Reads a response body of at most [`MAX_RESPONSE_LEN`] bytes.
+/// Parses `uri` and returns its host when the calendar is trusted.
+///
+/// The URI must use HTTPS, have no user, password, port, query or
+/// fragment, have an empty path, and have a host on the allow list.
+fn trusted_calendar_host(uri: &str) -> Option<String> {
+    let url = reqwest::Url::parse(uri).ok()?;
+    let plain = url.scheme() == "https"
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.port().is_none()
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && matches!(url.path(), "" | "/");
+    let host = url.host_str()?.to_ascii_lowercase();
+
+    (plain
+        && TRUSTED_CALENDAR_SUFFIXES
+            .iter()
+            .any(|suffix| host.ends_with(suffix)))
+    .then_some(host)
+}
+
+/// Reads a calendar response body of at most [`MAX_RESPONSE_LEN`] bytes.
 async fn read_limited(response: reqwest::Response) -> Result<Vec<u8>> {
-    if response
-        .content_length()
-        .is_some_and(|len| len > MAX_RESPONSE_LEN as u64)
-    {
-        return Err(sealer_error("calendar response too large".into()));
-    }
-
-    let body = response.bytes().await?;
-
-    if body.len() > MAX_RESPONSE_LEN {
-        return Err(sealer_error("calendar response too large".into()));
-    }
-
-    Ok(body.to_vec())
+    crate::http::read_limited(response, MAX_RESPONSE_LEN).await
 }
 
 /// Builds a sealer error for this backend.
@@ -323,6 +326,15 @@ mod tests {
         ));
         assert!(!is_trusted_calendar(
             "https://user@alice.btc.calendar.opentimestamps.org"
+        ));
+        assert!(!is_trusted_calendar(
+            "https://alice.btc.calendar.opentimestamps.org:8443"
+        ));
+        assert!(!is_trusted_calendar(
+            "https://alice.btc.calendar.opentimestamps.org/x"
+        ));
+        assert!(!is_trusted_calendar(
+            "https://evil.example\\@alice.btc.calendar.opentimestamps.org"
         ));
     }
 

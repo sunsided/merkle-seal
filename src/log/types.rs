@@ -112,7 +112,21 @@ impl SealCheck {
     /// Returns true when every check passed. Failed external proofs do not count.
     #[must_use]
     pub fn is_valid(&self) -> bool {
-        self.signature_valid && self.root_matches && self.bindings.iter().all(|b| b.bound)
+        self.signature_valid
+            && self.root_matches
+            && self.bindings.iter().all(|b| b.bound)
+            && self.is_anchored()
+    }
+
+    /// Returns true when at least one external proof exists and commits to the root.
+    ///
+    /// A seal without any anchor has only the operator signature, so it does
+    /// not prove when the root existed.
+    #[must_use]
+    pub fn is_anchored(&self) -> bool {
+        self.bindings
+            .iter()
+            .any(|b| b.bound && b.status != Status::Failed)
     }
 }
 

@@ -72,13 +72,7 @@ impl Rfc3161 {
             .await?
             .error_for_status()?;
 
-        let body = response.bytes().await?;
-
-        if body.len() > MAX_RESPONSE_LEN {
-            return Err(sealer_error("TSA response too large".into()));
-        }
-
-        Ok(body.to_vec())
+        crate::http::read_limited(response, MAX_RESPONSE_LEN).await
     }
 }
 

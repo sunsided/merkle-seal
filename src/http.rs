@@ -47,3 +47,35 @@ pub fn client() -> Result<reqwest::Client> {
 
     Ok(client)
 }
+
+/// Reads a response body, but stops as soon as it exceeds `max` bytes.
+///
+/// The body is read chunk by chunk, so an oversized answer never gets
+/// buffered in full.
+///
+/// # Errors
+///
+/// Returns [`Error::Format`] when the body is longer than `max`, and
+/// [`Error::Http`] when reading fails.
+pub async fn read_limited(mut response: reqwest::Response, max: usize) -> Result<Vec<u8>> {
+    let too_large = || Error::Format(format!("response is larger than {max} bytes"));
+
+    if response
+        .content_length()
+        .is_some_and(|len| usize::try_from(len).map_or(true, |len| len > max))
+    {
+        return Err(too_large());
+    }
+
+    let mut body = Vec::new();
+
+    while let Some(chunk) = response.chunk().await? {
+        if body.len() + chunk.len() > max {
+            return Err(too_large());
+        }
+
+        body.extend_from_slice(&chunk);
+    }
+
+    Ok(body)
+}
